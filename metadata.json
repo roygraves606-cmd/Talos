@@ -1,0 +1,6 @@
+{
+  "name": "LocalMind AI",
+  "description": "On-device AI workstation with LiteRT-LM local inference, Hugging Face discovery, compatibility engine, local MCP tool servers, Office/PDF generation, and autonomous agent workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

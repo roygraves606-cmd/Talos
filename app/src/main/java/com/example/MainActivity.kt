@@ -1,0 +1,448 @@
+package com.example
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.DeveloperBoard
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.example.data.local.ThemeMode
+import com.example.ui.WorkstationViewModel
+import com.example.ui.screens.AgentModeScreen
+import com.example.ui.screens.AiChatScreen
+import com.example.ui.screens.DeviceMonitorScreen
+import com.example.ui.screens.FilesScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.McpToolsScreen
+import com.example.ui.screens.ModelsScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.LocalMindTheme
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+
+@Serializable data object HomeRoute
+@Serializable data object AiChatRoute
+@Serializable data object ModelsRoute
+@Serializable data object AgentModeRoute
+@Serializable data object McpToolsRoute
+@Serializable data object FilesRoute
+@Serializable data object DeviceMonitorRoute
+@Serializable data object SettingsRoute
+
+private data class NavDestinationItem(
+    val route: Any,
+    val label: String,
+    val shortLabel: String,
+    val icon: ImageVector,
+    val tag: String,
+    val showInBottomBar: Boolean
+)
+
+private val WORKSTATION_DESTINATIONS = listOf(
+    NavDestinationItem(HomeRoute, "Home", "Home", Icons.Default.Home, "nav_home", true),
+    NavDestinationItem(AiChatRoute, "AI Chat", "Chat", Icons.AutoMirrored.Filled.Chat, "nav_chat", true),
+    NavDestinationItem(ModelsRoute, "Models", "Models", Icons.Default.DeveloperBoard, "nav_models", true),
+    NavDestinationItem(AgentModeRoute, "Agent Mode", "Agent", Icons.Default.AutoAwesome, "nav_agent", true),
+    NavDestinationItem(McpToolsRoute, "MCP Tools", "MCP", Icons.Default.Hub, "nav_mcp", false),
+    NavDestinationItem(FilesRoute, "Files", "Files", Icons.Default.Folder, "nav_files", true),
+    NavDestinationItem(DeviceMonitorRoute, "Device Monitor", "Device", Icons.Default.Memory, "nav_device", false),
+    NavDestinationItem(SettingsRoute, "Settings", "Settings", Icons.Default.Settings, "nav_settings", false)
+)
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: WorkstationViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        viewModel.handleOAuthRedirect(intent)
+
+        setContent {
+            val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+            val darkTheme = when (prefs.themeMode) {
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+                ThemeMode.SYSTEM -> isSystemInDarkTheme()
+            }
+
+            LocalMindTheme(darkTheme = darkTheme, dynamicColor = false) {
+                WorkstationRoot(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        viewModel.handleOAuthRedirect(intent)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WorkstationRoot(viewModel: WorkstationViewModel) {
+    val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentDest = backStackEntry?.destination
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val hardware by viewModel.hardware.collectAsStateWithLifecycle()
+    val downloadedModels by viewModel.downloadedModels.collectAsStateWithLifecycle()
+    val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
+    val inferenceState by viewModel.inferenceState.collectAsStateWithLifecycle()
+    val mcpStatuses by viewModel.mcpStatuses.collectAsStateWithLifecycle()
+    val mcpLogs by viewModel.mcpLogs.collectAsStateWithLifecycle()
+    val agentState by viewModel.agentState.collectAsStateWithLifecycle()
+    val recentTasks by viewModel.recentAgentTasks.collectAsStateWithLifecycle()
+    val modelsUi by viewModel.modelsUi.collectAsStateWithLifecycle()
+    val chatUi by viewModel.chatUi.collectAsStateWithLifecycle()
+    val conversations by viewModel.conversations.collectAsStateWithLifecycle()
+    val activeMessages by viewModel.activeMessages.collectAsStateWithLifecycle()
+    val workspaceFiles by viewModel.workspaceFiles.collectAsStateWithLifecycle()
+    val filePreview by viewModel.filePreview.collectAsStateWithLifecycle()
+    val mcpToolOutput by viewModel.mcpToolOutput.collectAsStateWithLifecycle()
+    val snackbarMsg by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val hasHfToken by viewModel.hasHfTokenSaved.collectAsStateWithLifecycle()
+    val gmailAuth by viewModel.gmailAuthState.collectAsStateWithLifecycle()
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(snackbarMsg) {
+        snackbarMsg?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.consumeSnackbar()
+        }
+    }
+
+    fun navigateTo(route: Any) {
+        navController.navigate(route) {
+            popUpTo(HomeRoute) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    val currentTitle = WORKSTATION_DESTINATIONS.firstOrNull { dest ->
+        currentDest?.hasRoute(dest.route::class) == true
+    }?.label ?: "LocalMind AI"
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 680.dp
+
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = !useRail,
+            drawerContent = {
+                ModalDrawerSheet {
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        text = "LocalMind AI",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                    )
+                    Text(
+                        text = "Offline AI Workstation",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    WORKSTATION_DESTINATIONS.forEach { item ->
+                        val selected = currentDest?.hasRoute(item.route::class) == true
+                        NavigationDrawerItem(
+                            label = { Text(item.label) },
+                            selected = selected,
+                            onClick = {
+                                scope.launch { drawerState.close() }
+                                navigateTo(item.route)
+                            },
+                            icon = { Icon(item.icon, contentDescription = item.label) },
+                            modifier = Modifier
+                                .padding(horizontal = 12.dp, vertical = 2.dp)
+                                .testTag("drawer_${item.tag}")
+                        )
+                    }
+                }
+            }
+        ) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                if (useRail) {
+                    NavigationRail(windowInsets = WindowInsets.safeDrawing) {
+                        Spacer(Modifier.height(8.dp))
+                        WORKSTATION_DESTINATIONS.forEach { item ->
+                            val selected = currentDest?.hasRoute(item.route::class) == true
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { navigateTo(item.route) },
+                                icon = { Icon(item.icon, contentDescription = item.label) },
+                                label = { Text(item.shortLabel) },
+                                modifier = Modifier.testTag(item.tag)
+                            )
+                        }
+                    }
+                }
+
+                Scaffold(
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    topBar = {
+                        TopAppBar(
+                            title = { Text(currentTitle, style = MaterialTheme.typography.titleLarge) },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surface
+                            ),
+                            navigationIcon = {
+                                if (!useRail) {
+                                    IconButton(
+                                        onClick = { scope.launch { drawerState.open() } },
+                                        modifier = Modifier.testTag("open_drawer_btn")
+                                    ) {
+                                        Icon(Icons.Default.Menu, contentDescription = "Open Workstation Navigation")
+                                    }
+                                }
+                            },
+                            actions = {
+                                if (!useRail) {
+                                    IconButton(
+                                        onClick = { navigateTo(McpToolsRoute) },
+                                        modifier = Modifier.testTag("top_mcp_btn")
+                                    ) {
+                                        Icon(Icons.Default.Hub, contentDescription = "MCP Tools")
+                                    }
+                                    IconButton(
+                                        onClick = { navigateTo(DeviceMonitorRoute) },
+                                        modifier = Modifier.testTag("top_device_btn")
+                                    ) {
+                                        Icon(Icons.Default.Memory, contentDescription = "Device Monitor")
+                                    }
+                                    IconButton(
+                                        onClick = { navigateTo(SettingsRoute) },
+                                        modifier = Modifier.testTag("top_settings_btn")
+                                    ) {
+                                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                                    }
+                                }
+                            }
+                        )
+                    },
+                    bottomBar = {
+                        if (!useRail) {
+                            NavigationBar {
+                                WORKSTATION_DESTINATIONS.filter { it.showInBottomBar }.forEach { item ->
+                                    val selected = currentDest?.hasRoute(item.route::class) == true
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { navigateTo(item.route) },
+                                        icon = { Icon(item.icon, contentDescription = item.label) },
+                                        label = { Text(item.shortLabel) },
+                                        modifier = Modifier.testTag(item.tag)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                ) { innerPadding ->
+                    NavHost(
+                        navController = navController,
+                        startDestination = HomeRoute,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    ) {
+                        composable<HomeRoute> {
+                            HomeScreen(
+                                hardware = hardware,
+                                inferenceState = inferenceState,
+                                mcpStatuses = mcpStatuses,
+                                recentTasks = recentTasks,
+                                offlineMode = prefs.offlineMode,
+                                onNavigateToModels = { navigateTo(ModelsRoute) },
+                                onNavigateToChat = { navigateTo(AiChatRoute) },
+                                onNavigateToAgent = { navigateTo(AgentModeRoute) },
+                                onNavigateToMcp = { navigateTo(McpToolsRoute) },
+                                onNavigateToDevice = { navigateTo(DeviceMonitorRoute) },
+                                onQuickCreateTemplate = { tpl ->
+                                    viewModel.generateTemplateDocument(tpl)
+                                    navigateTo(FilesRoute)
+                                }
+                            )
+                        }
+                        composable<AiChatRoute> {
+                            AiChatScreen(
+                                chatState = chatUi,
+                                conversations = conversations,
+                                messages = activeMessages,
+                                downloadedModels = downloadedModels,
+                                inferenceState = inferenceState,
+                                onNewConversation = viewModel::createNewConversation,
+                                onSelectConversation = viewModel::selectConversation,
+                                onLoadModel = viewModel::loadModel,
+                                onUpdateSettings = viewModel::updateChatSettings,
+                                onSendMessage = viewModel::sendChatMessage,
+                                onStopGeneration = viewModel::stopChatGeneration,
+                                onGoToModels = { navigateTo(ModelsRoute) }
+                            )
+                        }
+                        composable<ModelsRoute> {
+                            ModelsScreen(
+                                discoveryState = modelsUi,
+                                downloadedModels = downloadedModels,
+                                downloadHistory = downloadHistory,
+                                inferenceState = inferenceState,
+                                offlineMode = prefs.offlineMode,
+                                evaluateLocalCompatibility = viewModel::evaluateDownloadedCompatibility,
+                                onUpdateQuery = viewModel::updateSearchQuery,
+                                onSearch = viewModel::searchModels,
+                                onInspectModel = viewModel::inspectModel,
+                                onDismissDetail = viewModel::dismissModelDetail,
+                                onDownloadModel = viewModel::downloadModel,
+                                onPauseDownload = viewModel::pauseDownload,
+                                onResumeDownload = viewModel::resumeDownload,
+                                onCancelDownload = viewModel::cancelDownload,
+                                onLoadModel = viewModel::loadModel,
+                                onUnloadModel = viewModel::unloadActiveModel,
+                                onDeleteModel = viewModel::deleteDownloadedModel
+                            )
+                        }
+                        composable<AgentModeRoute> {
+                            AgentModeScreen(
+                                agentState = agentState,
+                                recentTasks = recentTasks,
+                                isModelReady = inferenceState.isReady,
+                                onStartAgent = viewModel::startAgent,
+                                onApproveAction = viewModel::approveAgentAction,
+                                onCancelAgent = viewModel::cancelAgent,
+                                onGoToModels = { navigateTo(ModelsRoute) }
+                            )
+                        }
+                        composable<McpToolsRoute> {
+                            McpToolsScreen(
+                                statuses = mcpStatuses,
+                                logs = mcpLogs,
+                                toolOutput = mcpToolOutput,
+                                onToggleServer = viewModel::toggleMcpServer,
+                                onExecuteTool = viewModel::executeMcpToolDirect,
+                                onDismissToolOutput = viewModel::dismissMcpToolOutput,
+                                onClearLogs = viewModel::clearMcpLogs
+                            )
+                        }
+                        composable<FilesRoute> {
+                            FilesScreen(
+                                files = workspaceFiles,
+                                filePreview = filePreview,
+                                requireDeleteConfirmation = prefs.requireFileDeleteConfirmation,
+                                resolveFile = viewModel::resolveWorkspaceFile,
+                                onRefresh = viewModel::refreshWorkspaceFiles,
+                                onGenerateTemplate = { tpl -> viewModel.generateTemplateDocument(tpl) },
+                                onPreviewFile = viewModel::previewWorkspaceFile,
+                                onClosePreview = viewModel::closeFilePreview,
+                                onDeleteFile = viewModel::deleteWorkspaceFile
+                            )
+                        }
+                        composable<DeviceMonitorRoute> {
+                            DeviceMonitorScreen(
+                                hardware = hardware,
+                                inferenceState = inferenceState,
+                                onRefresh = viewModel::refreshHardware
+                            )
+                        }
+                        composable<SettingsRoute> {
+                            SettingsScreen(
+                                prefs = prefs,
+                                hasHfTokenSaved = hasHfToken,
+                                gmailAuthState = gmailAuth,
+                                onSetTheme = viewModel::setThemeMode,
+                                onSetOfflineMode = viewModel::setOfflineMode,
+                                onSaveHfToken = viewModel::saveHuggingFaceToken,
+                                onSaveGmailClientId = viewModel::saveGmailClientId,
+                                onStartGmailOAuth = viewModel::startGmailOAuth,
+                                onDisconnectGmail = viewModel::disconnectGmail,
+                                onUpdateSecurityToggles = viewModel::updateSecurityToggles,
+                                onUpdateMaxIterations = viewModel::updateMaxAgentIterations
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
