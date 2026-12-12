@@ -144,20 +144,21 @@ class LiteRtLmInferenceEngine(
             }
 
             releaseInternalLocked()
+            val wantsGpu = when (preferredBackend) {
+                InferenceBackendCapability.GPU -> true
+                InferenceBackendCapability.CPU -> false
+                else -> model.supportsGpu && snapshot.supportedBackends.contains(InferenceBackendCapability.GPU)
+            }
             _state.update {
                 it.copy(
+                    activeModel = model,
+                    activeBackend = if (wantsGpu) InferenceBackendCapability.GPU else InferenceBackendCapability.CPU,
                     isLoading = true,
                     isReady = false,
                     lastError = null,
                     memoryPressureWarning = compat.warnings.firstOrNull(),
                     estimatedModelRamBytes = compat.estimatedTotalRuntimeRamBytes
                 )
-            }
-
-            val wantsGpu = when (preferredBackend) {
-                InferenceBackendCapability.GPU -> true
-                InferenceBackendCapability.CPU -> false
-                else -> model.supportsGpu && snapshot.supportedBackends.contains(InferenceBackendCapability.GPU)
             }
 
             val cachePath = File(context.cacheDir, "litert_cache").apply { mkdirs() }.absolutePath

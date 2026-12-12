@@ -1,5 +1,13 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -161,7 +169,13 @@ fun ModelsScreen(
                     width = if (isLoaded) 1.5.dp else 1.dp,
                     color = if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
                 ),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateItem(
+                        fadeInSpec = tween(220),
+                        fadeOutSpec = tween(160),
+                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                    )
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -480,7 +494,11 @@ fun ModelsScreen(
                 }
             }
 
-            if (showFilters) {
+            AnimatedVisibility(
+                visible = showFilters,
+                enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+            ) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     shape = RoundedCornerShape(16.dp),
@@ -606,6 +624,11 @@ fun ModelsScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .animateItem(
+                        fadeInSpec = tween(220),
+                        fadeOutSpec = tween(160),
+                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                    )
                     .clickable { onInspectModel(model) }
             ) {
                 Column(

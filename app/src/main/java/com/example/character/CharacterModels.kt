@@ -1,0 +1,330 @@
+package com.example.character
+
+import com.example.data.local.RoleplayCharacterEntity
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+enum class CharacterRating(val label: String) {
+    SAFE("Safe"),
+    MATURE("Mature")
+}
+
+@Serializable
+data class ExampleDialogueTurn(
+    val user: String = "",
+    val character: String = ""
+)
+
+@Serializable
+data class LorebookEntry(
+    val key: String = "",
+    val value: String = ""
+)
+
+data class RoleplayCharacterDraft(
+    val id: Long = 0L,
+    val displayName: String = "",
+    val introduction: String = "",
+    val rating: CharacterRating = CharacterRating.SAFE,
+    val tags: List<String> = emptyList(),
+    val creatorsNote: String = "",
+    val avatarPath: String? = null,
+    val backgroundPath: String? = null,
+    val galleryPaths: List<String> = emptyList(),
+    val realName: String = "",
+    val gender: String = "Non-binary",
+    val personality: String = "",
+    val scenario: String = "",
+    val exampleDialogues: List<ExampleDialogueTurn> = emptyList(),
+    val firstMessage: String = "",
+    val alternateFirstMessages: List<String> = emptyList(),
+    val lorebook: List<LorebookEntry> = emptyList(),
+    val systemPrompt: String = DEFAULT_ROLEPLAY_SYSTEM_PROMPT
+) {
+    val effectiveCharName: String
+        get() = realName.trim().ifBlank { displayName.trim() }.ifBlank { "Character" }
+
+    fun toEntity(nowMs: Long = System.currentTimeMillis()): RoleplayCharacterEntity {
+        val json = CharacterJson.codec
+        val cleanDisplay = displayName.trim().ifBlank { realName.trim() }.take(MAX_NAME_CHARS)
+        val cleanReal = realName.trim().ifBlank { cleanDisplay }.take(MAX_NAME_CHARS)
+        return RoleplayCharacterEntity(
+            id = id,
+            displayName = cleanDisplay,
+            introduction = introduction.trim().take(MAX_INTRO_CHARS),
+            rating = rating.label,
+            tagsJson = json.encodeToString(tags.take(MAX_TAGS)),
+            creatorsNote = creatorsNote.trim().take(MAX_CREATORS_NOTE_CHARS),
+            avatarPath = avatarPath,
+            backgroundPath = backgroundPath,
+            galleryPathsJson = json.encodeToString(galleryPaths.take(MAX_GALLERY_IMAGES)),
+            realName = cleanReal,
+            gender = gender.trim().ifBlank { "Non-binary" },
+            personality = personality.trim().take(MAX_PERSONALITY_CHARS),
+            scenario = scenario.trim().take(MAX_SCENARIO_CHARS),
+            exampleDialoguesJson = json.encodeToString(
+                exampleDialogues.filter { it.user.isNotBlank() || it.character.isNotBlank() }
+            ),
+            firstMessage = firstMessage.trim().take(MAX_FIRST_MESSAGE_CHARS),
+            alternateFirstMessagesJson = json.encodeToString(
+                alternateFirstMessages.map { it.trim().take(MAX_FIRST_MESSAGE_CHARS) }.filter { it.isNotBlank() }
+            ),
+            lorebookJson = json.encodeToString(
+                lorebook.filter { it.key.isNotBlank() && it.value.isNotBlank() }
+            ),
+            systemPrompt = systemPrompt.trim().ifBlank { DEFAULT_ROLEPLAY_SYSTEM_PROMPT },
+            createdAtMs = if (id == 0L) nowMs else nowMs,
+            updatedAtMs = nowMs
+        )
+    }
+
+    companion object {
+        const val MAX_NAME_CHARS = 100
+        const val MAX_INTRO_CHARS = 80
+        const val MAX_TAGS = 6
+        const val MAX_CREATORS_NOTE_CHARS = 2000
+        const val MAX_PERSONALITY_CHARS = 5000
+        const val MAX_SCENARIO_CHARS = 2200
+        const val MAX_FIRST_MESSAGE_CHARS = 2200
+        const val MAX_GALLERY_IMAGES = 10
+        const val MAX_SEED_DESCRIPTION_CHARS = 2000
+
+        const val DEFAULT_ROLEPLAY_SYSTEM_PROMPT =
+            "You are {{char}}. Write the next reply from {{char}} in this never-ending conversation between {{char}} and {{user}}. Gestures and other non-verbal actions are written between asterisks (for example, *waves hello* or *moves closer*)."
+    }
+}
+
+object CharacterJson {
+    val codec = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        isLenient = true
+    }
+}
+
+fun RoleplayCharacterEntity.toDraft(): RoleplayCharacterDraft {
+    val json = CharacterJson.codec
+    val tags = runCatching { json.decodeFromString<List<String>>(tagsJson) }.getOrDefault(emptyList())
+    val gallery = runCatching { json.decodeFromString<List<String>>(galleryPathsJson) }.getOrDefault(emptyList())
+    val dialogues = runCatching { json.decodeFromString<List<ExampleDialogueTurn>>(exampleDialoguesJson) }.getOrDefault(emptyList())
+    val alternates = runCatching { json.decodeFromString<List<String>>(alternateFirstMessagesJson) }.getOrDefault(emptyList())
+    val lore = runCatching { json.decodeFromString<List<LorebookEntry>>(lorebookJson) }.getOrDefault(emptyList())
+    val parsedRating = if (rating.equals("Mature", ignoreCase = true)) CharacterRating.MATURE else CharacterRating.SAFE
+
+    return RoleplayCharacterDraft(
+        id = id,
+        displayName = displayName,
+        introduction = introduction,
+        rating = parsedRating,
+        tags = tags,
+        creatorsNote = creatorsNote,
+        avatarPath = avatarPath,
+        backgroundPath = backgroundPath,
+        galleryPaths = gallery,
+        realName = realName,
+        gender = gender,
+        personality = personality,
+        scenario = scenario,
+        exampleDialogues = dialogues,
+        firstMessage = firstMessage,
+        alternateFirstMessages = alternates,
+        lorebook = lore,
+        systemPrompt = systemPrompt.ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT }
+    )
+}
+
+object RoleplayPromptEngine {
+
+    private val charMacroRegex = Regex("\\{\\{\\s*char\\s*\\}\\}", RegexOption.IGNORE_CASE)
+    private val userMacroRegex = Regex("\\{\\{\\s*user\\s*\\}\\}", RegexOption.IGNORE_CASE)
+
+    fun replaceMacros(text: String, charName: String, userName: String): String {
+        val safeChar = charName.trim().ifBlank { "Character" }
+        val safeUser = userName.trim().ifBlank { "User" }
+        return text
+            .replace(charMacroRegex, Regex.escapeReplacement(safeChar))
+            .replace(userMacroRegex, Regex.escapeReplacement(safeUser))
+    }
+
+    fun formatExampleDialoguesRaw(turns: List<ExampleDialogueTurn>): String {
+        if (turns.isEmpty()) return ""
+        return turns.joinToString("\n\n") { turn ->
+            buildString {
+                append("# {{user}}: ${turn.user.trim()}")
+                append("\n")
+                append("# {{char}}: ${turn.character.trim()}")
+            }
+        }
+    }
+
+    fun parseExampleDialoguesRaw(raw: String): List<ExampleDialogueTurn> {
+        if (raw.isBlank()) return emptyList()
+        val turns = mutableListOf<ExampleDialogueTurn>()
+        var currentUser: String? = null
+        val userBuffer = StringBuilder()
+        val charBuffer = StringBuilder()
+        var readingChar = false
+
+        fun flushTurn() {
+            val u = userBuffer.toString().trim()
+            val c = charBuffer.toString().trim()
+            if (u.isNotEmpty() || c.isNotEmpty()) {
+                turns.add(ExampleDialogueTurn(user = u, character = c))
+            }
+            userBuffer.clear()
+            charBuffer.clear()
+            currentUser = null
+            readingChar = false
+        }
+
+        for (line in raw.lines()) {
+            val trimmed = line.trim()
+            when {
+                trimmed.startsWith("# {{user}}:", ignoreCase = true) -> {
+                    if (readingChar || userBuffer.isNotEmpty()) {
+                        flushTurn()
+                    }
+                    val rest = trimmed.substringAfter(":").trim()
+                    userBuffer.append(rest)
+                    currentUser = rest
+                    readingChar = false
+                }
+                trimmed.startsWith("# {{char}}:", ignoreCase = true) -> {
+                    val rest = trimmed.substringAfter(":").trim()
+                    charBuffer.append(rest)
+                    readingChar = true
+                }
+                readingChar -> {
+                    if (charBuffer.isNotEmpty()) charBuffer.append("\n")
+                    charBuffer.append(line)
+                }
+                currentUser != null || userBuffer.isNotEmpty() -> {
+                    if (userBuffer.isNotEmpty()) userBuffer.append("\n")
+                    userBuffer.append(line)
+                }
+            }
+        }
+        flushTurn()
+        return turns
+    }
+
+    fun matchLorebookEntries(
+        lorebook: List<LorebookEntry>,
+        recentMessagesAndPrompt: List<String>
+    ): List<LorebookEntry> {
+        if (lorebook.isEmpty() || recentMessagesAndPrompt.isEmpty()) return emptyList()
+        val haystack = recentMessagesAndPrompt.joinToString("\n").lowercase()
+        return lorebook.filter { entry ->
+            val keys = entry.key.split(",")
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+            keys.any { k -> haystack.contains(k) }
+        }
+    }
+
+    fun buildEffectiveSystemPrompt(
+        character: RoleplayCharacterDraft,
+        userName: String,
+        recentMessagesAndPrompt: List<String> = emptyList()
+    ): String {
+        val charName = character.effectiveCharName
+        val resolvedUser = userName.trim().ifBlank { "User" }
+        val sb = StringBuilder()
+
+        sb.append(replaceMacros(character.systemPrompt.ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT }, charName, resolvedUser))
+
+        if (character.personality.isNotBlank()) {
+            sb.append("\n\n[Personality of ").append(charName).append("]\n")
+            sb.append(replaceMacros(character.personality, charName, resolvedUser))
+        }
+
+        if (character.scenario.isNotBlank()) {
+            sb.append("\n\n[Scenario]\n")
+            sb.append(replaceMacros(character.scenario, charName, resolvedUser))
+        }
+
+        if (character.exampleDialogues.isNotEmpty()) {
+            sb.append("\n\n[Example Dialogues]\n")
+            character.exampleDialogues.forEachIndexed { idx, turn ->
+                if (idx > 0) sb.append("\n")
+                if (turn.user.isNotBlank()) {
+                    sb.append(resolvedUser).append(": ").append(replaceMacros(turn.user, charName, resolvedUser)).append("\n")
+                }
+                if (turn.character.isNotBlank()) {
+                    sb.append(charName).append(": ").append(replaceMacros(turn.character, charName, resolvedUser)).append("\n")
+                }
+            }
+        }
+
+        val matchedLore = matchLorebookEntries(character.lorebook, recentMessagesAndPrompt)
+        if (matchedLore.isNotEmpty()) {
+            sb.append("\n\n[World & Lore Context]\n")
+            matchedLore.forEach { lore ->
+                sb.append("- ").append(lore.key.trim()).append(": ")
+                    .append(replaceMacros(lore.value.trim(), charName, resolvedUser)).append("\n")
+            }
+        }
+
+        return sb.toString().trim()
+    }
+}
+
+object LorebookImporter {
+
+    fun parseSillyTavernJson(rawJson: String): Result<List<LorebookEntry>> = runCatching {
+        val root = CharacterJson.codec.parseToJsonElement(rawJson)
+        val extracted = mutableListOf<LorebookEntry>()
+
+        when (root) {
+            is JsonArray -> extractFromArray(root, extracted)
+            is JsonObject -> {
+                val entriesElem = root["entries"]
+                when (entriesElem) {
+                    is JsonObject -> entriesElem.values.forEach { extractEntryObject(it, extracted) }
+                    is JsonArray -> extractFromArray(entriesElem, extracted)
+                    else -> extractEntryObject(root, extracted)
+                }
+            }
+            else -> error("Unsupported lorebook JSON root format.")
+        }
+
+        val cleaned = extracted.filter { it.key.isNotBlank() && it.value.isNotBlank() }
+        require(cleaned.isNotEmpty()) { "No valid lorebook key/content entries found in JSON file." }
+        cleaned
+    }
+
+    private fun extractFromArray(arr: JsonArray, out: MutableList<LorebookEntry>) {
+        arr.forEach { extractEntryObject(it, out) }
+    }
+
+    private fun extractEntryObject(element: JsonElement, out: MutableList<LorebookEntry>) {
+        val obj = element as? JsonObject ?: return
+        val enabled = obj["enabled"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+        val disable = obj["disable"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+        if (enabled == false || disable == true) return
+
+        val keysElem = obj["key"] ?: obj["keys"] ?: obj["keywords"]
+        val keyString = when (keysElem) {
+            is JsonArray -> keysElem.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+                .filter { it.isNotBlank() }
+                .joinToString(", ")
+            else -> keysElem?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        }
+
+        val content = obj["content"]?.jsonPrimitive?.contentOrNull
+            ?: obj["value"]?.jsonPrimitive?.contentOrNull
+            ?: obj["description"]?.jsonPrimitive?.contentOrNull
+            ?: ""
+
+        if (keyString.isNotBlank() && content.isNotBlank()) {
+            out.add(LorebookEntry(key = keyString, value = content.trim()))
+        }
+    }
+}

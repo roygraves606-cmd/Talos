@@ -4,6 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -115,7 +123,13 @@ fun McpToolsScreen(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(18.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateItem(
+                        fadeInSpec = tween(220),
+                        fadeOutSpec = tween(160),
+                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                    )
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -329,6 +343,11 @@ fun FilesScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .animateItem(
+                        fadeInSpec = tween(220),
+                        fadeOutSpec = tween(160),
+                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                    )
                     .clickable(enabled = !item.isDirectory) { onPreviewFile(item) }
             ) {
                 Row(
@@ -697,7 +716,11 @@ fun SettingsScreen(
                         Text("How to set up your Gmail OAuth Client ID")
                     }
 
-                    if (showGmailGuide) {
+                    AnimatedVisibility(
+                        visible = showGmailGuide,
+                        enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+                        exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+                    ) {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             shape = RoundedCornerShape(14.dp),

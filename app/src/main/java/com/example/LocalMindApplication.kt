@@ -2,6 +2,8 @@ package com.example
 
 import android.app.Application
 import com.example.agent.AgentOrchestrator
+import com.example.character.CharacterGeneratorService
+import com.example.character.CharacterMediaManager
 import com.example.data.local.LocalMindDatabase
 import com.example.data.local.PreferencesRepository
 import com.example.documents.DocumentTemplateEngine
@@ -78,6 +80,10 @@ class LocalMindApplication : Application() {
         private set
     lateinit var agentOrchestrator: AgentOrchestrator
         private set
+    lateinit var characterMediaManager: CharacterMediaManager
+        private set
+    lateinit var characterGeneratorService: CharacterGeneratorService
+        private set
 
     @Volatile
     private var latestOfflineMode = false
@@ -125,6 +131,8 @@ class LocalMindApplication : Application() {
         )
 
         inferenceEngine = LiteRtLmInferenceEngine(this, hardwareDetector, compatibilityManager)
+        characterMediaManager = CharacterMediaManager(this)
+        characterGeneratorService = CharacterGeneratorService(inferenceEngine)
         gmailOAuthManager = GmailOAuthManager(this, cryptoManager)
         gmailApiClient = GmailApiClient()
 

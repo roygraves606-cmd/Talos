@@ -2,22 +2,31 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.LocalMindApplication
 import com.example.agent.AgentUiState
+import com.example.character.CharacterMediaSlot
+import com.example.character.CharacterRating
+import com.example.character.LorebookImporter
+import com.example.character.RoleplayCharacterDraft
+import com.example.character.RoleplayPromptEngine
+import com.example.character.toDraft
 import com.example.data.local.AgentTaskEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.DownloadHistoryEntity
 import com.example.data.local.DownloadedModelEntity
 import com.example.data.local.McpServerLogEntity
+import com.example.data.local.RoleplayCharacterEntity
 import com.example.data.local.ThemeMode
 import com.example.data.local.WorkstationPreferences
 import com.example.documents.DocumentTemplateType
 import com.example.documents.WorkspaceFileInfo
 import com.example.gmail.GmailAuthState
 import com.example.hardware.CompatibilityReport
+import com.example.hardware.CompatibilityTier
 import com.example.hardware.DeviceHardwareSnapshot
 import com.example.hardware.InferenceBackendCapability
 import com.example.huggingface.HfDiscoveredModel
@@ -65,6 +74,15 @@ data class ChatUiState(
     val error: String? = null
 )
 
+data class CharacterStudioUiState(
+    val isEditing: Boolean = false,
+    val draft: RoleplayCharacterDraft = RoleplayCharacterDraft(),
+    val currentStep: Int = 0,
+    val showGenerateModal: Boolean = false,
+    val isGeneratingAi: Boolean = false,
+    val aiGenerateError: String? = null
+)
+
 class WorkstationViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as LocalMindApplication
@@ -101,6 +119,21 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     val conversations: StateFlow<List<ConversationEntity>> = db.conversationDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val characters: StateFlow<List<RoleplayCharacterEntity>> = db.characterDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _characterStudio = MutableStateFlow(CharacterStudioUiState())
+    val characterStudio: StateFlow<CharacterStudioUiState> = _characterStudio.asStateFlow()
+
+    val activeConversation: StateFlow<ConversationEntity?> = combine(conversations, _chatUi) { list, chat ->
+        list.firstOrNull { it.id == chat.activeConversationId }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val activeChatCharacter: StateFlow<RoleplayCharacterDraft?> = combine(activeConversation, characters) { conv, chars ->
+        val cid = conv?.characterId ?: return@combine null
+        chars.firstOrNull { it.id == cid }?.toDraft()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val activeMessages: StateFlow<List<ChatMessageEntity>> = _chatUi
@@ -386,11 +419,57 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
             val now = System.currentTimeMillis()
+            val priorMessages = db.conversationDao().getMessagesOnce(cid)
+            val conv = db.conversationDao().getById(cid)
+            val characterDraft = conv?.characterId?.let { db.characterDao().getById(it)?.toDraft() }
+            val userName = conv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User"
+
             db.conversationDao().insertMessage(
                 ChatMessageEntity(conversationId = cid, role = "user", content = trimmed, createdAtMs = now)
             )
-            if (activeMessages.value.isEmpty()) {
+            if (priorMessages.isEmpty() && conv?.characterId == null) {
                 db.conversationDao().updateTitleAndTime(cid, trimmed.take(36), now)
+            }
+
+            // Build prompt sent to local model, dynamically injecting matched Lorebook items
+            // and initial roleplay greeting context without resetting LiteRT-LM KV cache.
+            val promptForModel = buildString {
+                if (characterDraft != null) {
+                    val recentTexts = priorMessages.takeLast(8).map { it.content } + trimmed
+                    val matchedLore = RoleplayPromptEngine.matchLorebookEntries(
+                        lorebook = characterDraft.lorebook,
+                        recentMessagesAndPrompt = recentTexts
+                    )
+                    if (matchedLore.isNotEmpty()) {
+                        append("[World Lore Context:\n")
+                        matchedLore.forEach { lore ->
+                            append("- ")
+                                .append(lore.key.trim())
+                                .append(": ")
+                                .append(
+                                    RoleplayPromptEngine.replaceMacros(
+                                        lore.value.trim(),
+                                        characterDraft.effectiveCharName,
+                                        userName
+                                    )
+                                )
+                                .append("\n")
+                        }
+                        append("]\n\n")
+                    }
+                    val hasPriorUserTurn = priorMessages.any { it.role == "user" }
+                    val openingAssistantMsg = priorMessages.firstOrNull { it.role == "assistant" }
+                    if (!hasPriorUserTurn && openingAssistantMsg != null) {
+                        append("[Your previous opening message as ")
+                            .append(characterDraft.effectiveCharName)
+                            .append(":\n")
+                            .append(openingAssistantMsg.content)
+                            .append("]\n\n")
+                            .append(userName)
+                            .append(": ")
+                    }
+                }
+                append(trimmed)
             }
 
             _chatUi.update { it.copy(streamingReply = "", error = null) }
@@ -405,7 +484,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     topK = _chatUi.value.topK,
                     contextLength = _chatUi.value.contextLength
                 )
-                app.inferenceEngine.generateStreaming(trimmed, settings).collect { chunk ->
+                app.inferenceEngine.generateStreaming(promptForModel, settings).collect { chunk ->
                     accumulator.append(chunk)
                     _chatUi.update { it.copy(streamingReply = accumulator.toString()) }
                 }
@@ -449,6 +528,376 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     fun clearChatError() {
         _chatUi.update { it.copy(error = null) }
+    }
+
+    // ---- Roleplay Characters & Studio ----
+
+    fun openNewCharacterStudio() {
+        _characterStudio.value = CharacterStudioUiState(
+            isEditing = true,
+            draft = RoleplayCharacterDraft(),
+            currentStep = 0
+        )
+    }
+
+    fun editCharacter(entity: RoleplayCharacterEntity) {
+        _characterStudio.value = CharacterStudioUiState(
+            isEditing = true,
+            draft = entity.toDraft(),
+            currentStep = 0
+        )
+    }
+
+    fun closeCharacterStudio() {
+        _characterStudio.update {
+            it.copy(isEditing = false, showGenerateModal = false, aiGenerateError = null)
+        }
+    }
+
+    fun setCharacterStep(step: Int) {
+        _characterStudio.update { it.copy(currentStep = step.coerceIn(0, 2)) }
+    }
+
+    fun updateCharacterDraft(transform: (RoleplayCharacterDraft) -> RoleplayCharacterDraft) {
+        _characterStudio.update { it.copy(draft = transform(it.draft)) }
+    }
+
+    fun clearCharacterDraft() {
+        _characterStudio.update {
+            it.copy(
+                draft = RoleplayCharacterDraft(id = it.draft.id),
+                aiGenerateError = null
+            )
+        }
+        _snackbarMessage.value = "Character fields cleared."
+    }
+
+    fun saveCharacter() {
+        val draft = _characterStudio.value.draft
+        val hasName = draft.displayName.isNotBlank() || draft.realName.isNotBlank()
+        when {
+            !hasName -> {
+                _characterStudio.update { it.copy(currentStep = 1) }
+                _snackbarMessage.value = "Enter a character Name in Step 2."
+                return
+            }
+            draft.introduction.isBlank() -> {
+                _characterStudio.update { it.copy(currentStep = 0) }
+                _snackbarMessage.value = "Add a brief Introduction in Step 1."
+                return
+            }
+            draft.personality.isBlank() -> {
+                _characterStudio.update { it.copy(currentStep = 1) }
+                _snackbarMessage.value = "Describe the character's Personality in Step 2."
+                return
+            }
+            draft.scenario.isBlank() -> {
+                _characterStudio.update { it.copy(currentStep = 1) }
+                _snackbarMessage.value = "Describe the Scenario in Step 2."
+                return
+            }
+            draft.firstMessage.isBlank() -> {
+                _characterStudio.update { it.copy(currentStep = 1) }
+                _snackbarMessage.value = "Add a First Message in Step 2."
+                return
+            }
+            draft.systemPrompt.isBlank() -> {
+                _characterStudio.update { it.copy(currentStep = 2) }
+                _snackbarMessage.value = "System Prompt cannot be empty in Step 3."
+                return
+            }
+        }
+
+        viewModelScope.launch {
+            val entity = draft.toEntity()
+            db.characterDao().upsert(entity)
+            _characterStudio.update { it.copy(isEditing = false, showGenerateModal = false, aiGenerateError = null) }
+            _snackbarMessage.value = "Saved character: ${entity.displayName}"
+        }
+    }
+
+    fun deleteCharacter(entity: RoleplayCharacterEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val draft = entity.toDraft()
+            app.characterMediaManager.deleteMediaFileIfLocal(draft.avatarPath)
+            app.characterMediaManager.deleteMediaFileIfLocal(draft.backgroundPath)
+            draft.galleryPaths.forEach { app.characterMediaManager.deleteMediaFileIfLocal(it) }
+            db.characterDao().deleteById(entity.id)
+            _snackbarMessage.value = "Deleted ${entity.displayName}"
+        }
+    }
+
+    fun pickCharacterMedia(uri: Uri, slot: CharacterMediaSlot) {
+        viewModelScope.launch {
+            val res = app.characterMediaManager.importPickedMedia(uri, slot)
+            res.fold(
+                onSuccess = { path ->
+                    _characterStudio.update { state ->
+                        val updated = when (slot) {
+                            CharacterMediaSlot.AVATAR -> state.draft.copy(avatarPath = path)
+                            CharacterMediaSlot.BACKGROUND -> state.draft.copy(backgroundPath = path)
+                            CharacterMediaSlot.GALLERY -> {
+                                val next = (state.draft.galleryPaths + path).take(RoleplayCharacterDraft.MAX_GALLERY_IMAGES)
+                                state.draft.copy(galleryPaths = next)
+                            }
+                        }
+                        state.copy(draft = updated)
+                    }
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.message ?: "Unable to attach media."
+                }
+            )
+        }
+    }
+
+    fun pickCharacterGalleryMedia(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val currentCount = _characterStudio.value.draft.galleryPaths.size
+            val remaining = (RoleplayCharacterDraft.MAX_GALLERY_IMAGES - currentCount).coerceAtLeast(0)
+            if (remaining == 0) {
+                _snackbarMessage.value = "Gallery limit of ${RoleplayCharacterDraft.MAX_GALLERY_IMAGES} images reached."
+                return@launch
+            }
+            val imported = mutableListOf<String>()
+            var lastError: String? = null
+            for (uri in uris.take(remaining)) {
+                app.characterMediaManager.importPickedMedia(uri, CharacterMediaSlot.GALLERY).fold(
+                    onSuccess = { imported.add(it) },
+                    onFailure = { lastError = it.message }
+                )
+            }
+            if (imported.isNotEmpty()) {
+                _characterStudio.update { state ->
+                    val combined = (state.draft.galleryPaths + imported).take(RoleplayCharacterDraft.MAX_GALLERY_IMAGES)
+                    state.copy(draft = state.draft.copy(galleryPaths = combined))
+                }
+                _snackbarMessage.value = "Added ${imported.size} gallery image(s)."
+            } else if (lastError != null) {
+                _snackbarMessage.value = lastError
+            }
+        }
+    }
+
+    fun removeCharacterGalleryImage(path: String) {
+        _characterStudio.update { state ->
+            state.copy(draft = state.draft.copy(galleryPaths = state.draft.galleryPaths - path))
+        }
+    }
+
+    fun importCharacterLorebook(uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: error("Unable to open selected lorebook file.")
+                    LorebookImporter.parseSillyTavernJson(raw).getOrThrow()
+                }
+            }
+            res.fold(
+                onSuccess = { entries ->
+                    _characterStudio.update { state ->
+                        val merged = (state.draft.lorebook + entries)
+                            .distinctBy { it.key.lowercase().trim() to it.value.trim() }
+                        state.copy(draft = state.draft.copy(lorebook = merged))
+                    }
+                    _snackbarMessage.value = "Imported ${entries.size} lorebook entries."
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.message ?: "Invalid lorebook JSON."
+                }
+            )
+        }
+    }
+
+    fun openAiGenerateModal() {
+        _characterStudio.update { it.copy(showGenerateModal = true, aiGenerateError = null) }
+    }
+
+    fun dismissAiGenerateModal() {
+        if (!_characterStudio.value.isGeneratingAi) {
+            _characterStudio.update { it.copy(showGenerateModal = false, aiGenerateError = null) }
+        }
+    }
+
+    fun autoGenerateCharacterWithAi(
+        seedName: String,
+        description: String,
+        gender: String,
+        rating: CharacterRating
+    ) {
+        if (_characterStudio.value.isGeneratingAi) return
+        viewModelScope.launch {
+            _characterStudio.update { it.copy(isGeneratingAi = true, aiGenerateError = null) }
+
+            if (!inferenceState.value.isReady) {
+                val downloaded = withContext(Dispatchers.IO) { db.downloadedModelDao().getAllOnce() }
+                val candidate = downloaded.firstOrNull { evaluateDownloadedCompatibility(it).tier != CompatibilityTier.RED }
+                    ?: downloaded.firstOrNull()
+                if (candidate == null) {
+                    _characterStudio.update {
+                        it.copy(
+                            isGeneratingAi = false,
+                            aiGenerateError = "No downloaded local .litertlm model found. Download a model in Models first."
+                        )
+                    }
+                    return@launch
+                }
+                val settings = InferenceSamplerSettings(
+                    systemPrompt = _chatUi.value.systemPrompt,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength
+                )
+                val loadRes = app.inferenceEngine.loadModel(candidate, settings, null)
+                if (loadRes.isFailure) {
+                    _characterStudio.update {
+                        it.copy(
+                            isGeneratingAi = false,
+                            aiGenerateError = loadRes.exceptionOrNull()?.message ?: "Failed to load local model."
+                        )
+                    }
+                    return@launch
+                }
+                db.downloadedModelDao().markLoaded(candidate.repoId, System.currentTimeMillis())
+                app.preferencesRepository.setActiveModelRepoId(candidate.repoId)
+                refreshHardware()
+            }
+
+            val genRes = app.characterGeneratorService.autoGenerateFromDetails(
+                seedName = seedName,
+                description = description,
+                gender = gender,
+                rating = rating,
+                existingDraft = _characterStudio.value.draft
+            )
+            genRes.fold(
+                onSuccess = { generatedDraft ->
+                    _characterStudio.update {
+                        it.copy(
+                            isEditing = true,
+                            draft = generatedDraft,
+                            currentStep = 0,
+                            showGenerateModal = false,
+                            isGeneratingAi = false,
+                            aiGenerateError = null
+                        )
+                    }
+                    _snackbarMessage.value = "Character generated with local AI. Review & Save!"
+                },
+                onFailure = { err ->
+                    _characterStudio.update {
+                        it.copy(
+                            isGeneratingAi = false,
+                            aiGenerateError = err.message ?: "Local AI generation failed."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun startRoleplayChat(entity: RoleplayCharacterEntity, onReadyToOpenChat: () -> Unit) {
+        viewModelScope.launch {
+            val draft = entity.toDraft()
+            val userName = "User"
+            val baseSystemPrompt = RoleplayPromptEngine.buildEffectiveSystemPrompt(
+                character = draft,
+                userName = userName,
+                recentMessagesAndPrompt = emptyList()
+            )
+            val now = System.currentTimeMillis()
+            val convId = db.conversationDao().insert(
+                ConversationEntity(
+                    title = draft.displayName.ifBlank { draft.effectiveCharName }.take(36),
+                    modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
+                    systemPrompt = baseSystemPrompt,
+                    characterId = entity.id,
+                    userPersonaName = userName,
+                    createdAtMs = now,
+                    updatedAtMs = now
+                )
+            )
+            val opening = RoleplayPromptEngine.replaceMacros(
+                draft.firstMessage,
+                draft.effectiveCharName,
+                userName
+            ).trim()
+            if (opening.isNotEmpty()) {
+                db.conversationDao().insertMessage(
+                    ChatMessageEntity(
+                        conversationId = convId,
+                        role = "assistant",
+                        content = opening,
+                        createdAtMs = now
+                    )
+                )
+            }
+            _chatUi.update {
+                it.copy(
+                    activeConversationId = convId,
+                    systemPrompt = baseSystemPrompt,
+                    streamingReply = "",
+                    error = null
+                )
+            }
+            app.inferenceEngine.resetConversation(
+                InferenceSamplerSettings(
+                    systemPrompt = baseSystemPrompt,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength
+                )
+            )
+            onReadyToOpenChat()
+        }
+    }
+
+    fun cycleAlternateFirstMessage(index: Int) {
+        val conv = activeConversation.value ?: return
+        val draft = activeChatCharacter.value ?: return
+        val allGreetings = listOf(draft.firstMessage) + draft.alternateFirstMessages
+        if (allGreetings.isEmpty()) return
+        val chosenRaw = allGreetings[index.coerceIn(0, allGreetings.lastIndex)]
+        val resolved = RoleplayPromptEngine.replaceMacros(
+            chosenRaw,
+            draft.effectiveCharName,
+            conv.userPersonaName
+        ).trim()
+        viewModelScope.launch {
+            val msgs = db.conversationDao().getMessagesOnce(conv.id)
+            if (msgs.size == 1 && msgs.first().role == "assistant" && resolved.isNotEmpty()) {
+                db.conversationDao().updateMessageContent(msgs.first().id, resolved)
+            }
+        }
+    }
+
+    fun updateActiveUserPersonaName(userName: String) {
+        val clean = userName.trim().ifBlank { "User" }
+        val conv = activeConversation.value ?: return
+        val draft = activeChatCharacter.value
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            db.conversationDao().updateUserPersonaName(conv.id, clean, now)
+            if (draft != null) {
+                val rebuilt = RoleplayPromptEngine.buildEffectiveSystemPrompt(draft, clean, emptyList())
+                db.conversationDao().updateSystemPrompt(conv.id, rebuilt, now)
+                _chatUi.update { it.copy(systemPrompt = rebuilt) }
+                app.inferenceEngine.resetConversation(
+                    InferenceSamplerSettings(
+                        systemPrompt = rebuilt,
+                        temperature = _chatUi.value.temperature,
+                        topP = _chatUi.value.topP,
+                        topK = _chatUi.value.topK,
+                        contextLength = _chatUi.value.contextLength
+                    )
+                )
+            }
+            _snackbarMessage.value = "Updated persona name to $clean"
+        }
     }
 
     // ---- Agent Mode ----

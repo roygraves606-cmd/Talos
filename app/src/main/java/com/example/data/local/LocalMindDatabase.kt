@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -11,17 +13,19 @@ import androidx.room.RoomDatabase
         DownloadHistoryEntity::class,
         ConversationEntity::class,
         ChatMessageEntity::class,
+        RoleplayCharacterEntity::class,
         AgentTaskEntity::class,
         McpServerConfigEntity::class,
         McpServerLogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class LocalMindDatabase : RoomDatabase() {
     abstract fun downloadedModelDao(): DownloadedModelDao
     abstract fun downloadHistoryDao(): DownloadHistoryDao
     abstract fun conversationDao(): ConversationDao
+    abstract fun characterDao(): CharacterDao
     abstract fun agentTaskDao(): AgentTaskDao
     abstract fun mcpServerDao(): McpServerDao
 
@@ -29,13 +33,49 @@ abstract class LocalMindDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: LocalMindDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `roleplay_characters` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `introduction` TEXT NOT NULL,
+                        `rating` TEXT NOT NULL,
+                        `tagsJson` TEXT NOT NULL,
+                        `creatorsNote` TEXT NOT NULL,
+                        `avatarPath` TEXT,
+                        `backgroundPath` TEXT,
+                        `galleryPathsJson` TEXT NOT NULL,
+                        `realName` TEXT NOT NULL,
+                        `gender` TEXT NOT NULL,
+                        `personality` TEXT NOT NULL,
+                        `scenario` TEXT NOT NULL,
+                        `exampleDialoguesJson` TEXT NOT NULL,
+                        `firstMessage` TEXT NOT NULL,
+                        `alternateFirstMessagesJson` TEXT NOT NULL,
+                        `lorebookJson` TEXT NOT NULL,
+                        `systemPrompt` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `characterId` INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `userPersonaName` TEXT NOT NULL DEFAULT 'User'")
+            }
+        }
+
         fun getInstance(context: Context): LocalMindDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     LocalMindDatabase::class.java,
                     "localmind_workstation.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

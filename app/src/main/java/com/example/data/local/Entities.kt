@@ -46,6 +46,32 @@ data class ConversationEntity(
     val title: String,
     val modelRepoId: String,
     val systemPrompt: String,
+    val characterId: Long? = null,
+    val userPersonaName: String = "User",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "roleplay_characters")
+data class RoleplayCharacterEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val displayName: String,
+    val introduction: String,
+    val rating: String = "Safe",
+    val tagsJson: String = "[]",
+    val creatorsNote: String = "",
+    val avatarPath: String? = null,
+    val backgroundPath: String? = null,
+    val galleryPathsJson: String = "[]",
+    val realName: String,
+    val gender: String = "Non-binary",
+    val personality: String,
+    val scenario: String,
+    val exampleDialoguesJson: String = "[]",
+    val firstMessage: String,
+    val alternateFirstMessagesJson: String = "[]",
+    val lorebookJson: String = "[]",
+    val systemPrompt: String,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )

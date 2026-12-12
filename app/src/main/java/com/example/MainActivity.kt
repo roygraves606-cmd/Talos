@@ -13,16 +13,32 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -32,12 +48,15 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -52,7 +71,9 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
@@ -61,12 +82,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,9 +105,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.local.ThemeMode
+import com.example.hardware.ModelCompatibilityManager
+import com.example.inference.InferenceRuntimeState
 import com.example.ui.WorkstationViewModel
 import com.example.ui.screens.AgentModeScreen
 import com.example.ui.screens.AiChatScreen
+import com.example.ui.screens.CharactersScreen
 import com.example.ui.screens.DeviceMonitorScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.HomeScreen
@@ -91,6 +123,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable data object HomeRoute
 @Serializable data object AiChatRoute
+@Serializable data object CharactersRoute
 @Serializable data object ModelsRoute
 @Serializable data object AgentModeRoute
 @Serializable data object McpToolsRoute
@@ -110,10 +143,11 @@ private data class NavDestinationItem(
 private val WORKSTATION_DESTINATIONS = listOf(
     NavDestinationItem(HomeRoute, "Home", "Home", Icons.Default.Home, "nav_home", true),
     NavDestinationItem(AiChatRoute, "AI Chat", "Chat", Icons.AutoMirrored.Filled.Chat, "nav_chat", true),
+    NavDestinationItem(CharactersRoute, "Characters", "Chars", Icons.Default.Person, "nav_characters", true),
     NavDestinationItem(ModelsRoute, "Models", "Models", Icons.Default.DeveloperBoard, "nav_models", true),
     NavDestinationItem(AgentModeRoute, "Agent Mode", "Agent", Icons.Default.AutoAwesome, "nav_agent", true),
     NavDestinationItem(McpToolsRoute, "MCP Tools", "MCP", Icons.Default.Hub, "nav_mcp", false),
-    NavDestinationItem(FilesRoute, "Files", "Files", Icons.Default.Folder, "nav_files", true),
+    NavDestinationItem(FilesRoute, "Files", "Files", Icons.Default.Folder, "nav_files", false),
     NavDestinationItem(DeviceMonitorRoute, "Device Monitor", "Device", Icons.Default.Memory, "nav_device", false),
     NavDestinationItem(SettingsRoute, "Settings", "Settings", Icons.Default.Settings, "nav_settings", false)
 )
@@ -184,6 +218,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
     val modelsUi by viewModel.modelsUi.collectAsStateWithLifecycle()
     val chatUi by viewModel.chatUi.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
+    val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
+    val activeChatCharacter by viewModel.activeChatCharacter.collectAsStateWithLifecycle()
+    val characters by viewModel.characters.collectAsStateWithLifecycle()
+    val characterStudio by viewModel.characterStudio.collectAsStateWithLifecycle()
     val activeMessages by viewModel.activeMessages.collectAsStateWithLifecycle()
     val workspaceFiles by viewModel.workspaceFiles.collectAsStateWithLifecycle()
     val filePreview by viewModel.filePreview.collectAsStateWithLifecycle()
@@ -227,8 +265,16 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
         currentDest?.hasRoute(dest.route::class) == true
     }?.label ?: "LocalMind AI"
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 680.dp
+    var hideLoadingPopup by remember { mutableStateOf(false) }
+    LaunchedEffect(inferenceState.isLoading) {
+        if (inferenceState.isLoading) {
+            hideLoadingPopup = false
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useRail = maxWidth >= 680.dp
 
         ModalNavigationDrawer(
             drawerState = drawerState,
@@ -313,7 +359,14 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                     topBar = {
                         Column {
                             TopAppBar(
-                                title = { Text(currentTitle, style = MaterialTheme.typography.titleLarge) },
+                                title = {
+                                    Text(
+                                        currentTitle,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 colors = TopAppBarDefaults.topAppBarColors(
                                     containerColor = MaterialTheme.colorScheme.background,
                                     titleContentColor = MaterialTheme.colorScheme.onBackground,
@@ -332,6 +385,12 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 },
                                 actions = {
                                     if (!useRail) {
+                                        IconButton(
+                                            onClick = { navigateTo(FilesRoute) },
+                                            modifier = Modifier.testTag("top_files_btn")
+                                        ) {
+                                            Icon(Icons.Default.Folder, contentDescription = "Files")
+                                        }
                                         IconButton(
                                             onClick = { navigateTo(McpToolsRoute) },
                                             modifier = Modifier.testTag("top_mcp_btn")
@@ -389,6 +448,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                     NavHost(
                         navController = navController,
                         startDestination = HomeRoute,
+                        enterTransition = { fadeIn(animationSpec = tween(200)) },
+                        exitTransition = { fadeOut(animationSpec = tween(160)) },
+                        popEnterTransition = { fadeIn(animationSpec = tween(200)) },
+                        popExitTransition = { fadeOut(animationSpec = tween(160)) },
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding)
@@ -418,6 +481,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 messages = activeMessages,
                                 downloadedModels = downloadedModels,
                                 inferenceState = inferenceState,
+                                activeCharacter = activeChatCharacter,
+                                activeConversation = activeConversation,
+                                onCycleAlternateFirstMessage = viewModel::cycleAlternateFirstMessage,
+                                onUpdateUserPersonaName = viewModel::updateActiveUserPersonaName,
                                 onNewConversation = viewModel::createNewConversation,
                                 onSelectConversation = viewModel::selectConversation,
                                 onLoadModel = viewModel::loadModel,
@@ -426,6 +493,34 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onStopGeneration = viewModel::stopChatGeneration,
                                 onDismissError = viewModel::clearChatError,
                                 onGoToModels = { navigateTo(ModelsRoute) }
+                            )
+                        }
+                        composable<CharactersRoute> {
+                            CharactersScreen(
+                                characters = characters,
+                                studioState = characterStudio,
+                                downloadedModels = downloadedModels,
+                                inferenceState = inferenceState,
+                                onOpenNewStudio = viewModel::openNewCharacterStudio,
+                                onEditCharacter = viewModel::editCharacter,
+                                onDeleteCharacter = viewModel::deleteCharacter,
+                                onStartRoleplayChat = { charEntity ->
+                                    viewModel.startRoleplayChat(charEntity) {
+                                        navigateTo(AiChatRoute)
+                                    }
+                                },
+                                onCloseStudio = viewModel::closeCharacterStudio,
+                                onSetStep = viewModel::setCharacterStep,
+                                onUpdateDraft = viewModel::updateCharacterDraft,
+                                onClearDraft = viewModel::clearCharacterDraft,
+                                onSaveCharacter = viewModel::saveCharacter,
+                                onOpenGenerateModal = viewModel::openAiGenerateModal,
+                                onDismissGenerateModal = viewModel::dismissAiGenerateModal,
+                                onAutoGenerateWithAi = viewModel::autoGenerateCharacterWithAi,
+                                onPickMedia = viewModel::pickCharacterMedia,
+                                onPickGalleryMedia = viewModel::pickCharacterGalleryMedia,
+                                onRemoveGalleryImage = viewModel::removeCharacterGalleryImage,
+                                onImportLorebook = viewModel::importCharacterLorebook
                             )
                         }
                         composable<ModelsRoute> {
@@ -509,6 +604,115 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                             )
                         }
                     }
+                }
+            }
+        }
+        }
+
+        AnimatedVisibility(
+            visible = inferenceState.isLoading && !hideLoadingPopup,
+            enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = tween(220)),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180))
+        ) {
+            ModelLoadingPopup(
+                inferenceState = inferenceState,
+                onDismissToBackground = { hideLoadingPopup = true }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelLoadingPopup(
+    inferenceState: InferenceRuntimeState,
+    onDismissToBackground: () -> Unit
+) {
+    val model = inferenceState.activeModel
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.65f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .testTag("model_loading_popup"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(22.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+                .padding(24.dp)
+                .widthIn(max = 360.dp)
+                .fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(30.dp),
+                    strokeWidth = 2.5.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Loading Local Model",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = model?.displayName ?: "Initializing LiteRT-LM…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val subtitle = buildString {
+                    model?.let {
+                        append("${String.format("%.1f", it.parameterBillions)}B · ${it.quantization}")
+                    }
+                    inferenceState.activeBackend?.let {
+                        if (isNotEmpty()) append(" · ")
+                        append(it.label)
+                    }
+                    if (inferenceState.estimatedModelRamBytes > 0L) {
+                        if (isNotEmpty()) append(" · ")
+                        append("Est. ${ModelCompatibilityManager.formatBytes(inferenceState.estimatedModelRamBytes)}")
+                    }
+                }
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .clip(RoundedCornerShape(1.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                )
+                Text(
+                    text = "Preparing weights and KV cache on device…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                TextButton(
+                    onClick = onDismissToBackground,
+                    modifier = Modifier.testTag("hide_loading_popup_btn")
+                ) {
+                    Text("Run in Background")
                 }
             }
         }
