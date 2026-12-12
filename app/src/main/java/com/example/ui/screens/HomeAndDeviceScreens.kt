@@ -15,10 +15,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
@@ -30,24 +30,22 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.AgentTaskEntity
 import com.example.documents.DocumentTemplateType
-import com.example.hardware.CompatibilityTier
 import com.example.hardware.DeviceHardwareSnapshot
 import com.example.hardware.ModelCompatibilityManager
 import com.example.inference.InferenceRuntimeState
@@ -56,9 +54,6 @@ import com.example.ui.components.HeroWorkstationBanner
 import com.example.ui.components.MetricGaugeCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusDotPill
-import com.example.ui.theme.AmberCaution
-import com.example.ui.theme.CrimsonAlert
-import com.example.ui.theme.EmeraldMint
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -84,10 +79,10 @@ fun HomeScreen(
     val runningMcp = mcpStatuses.count { it.isRunning }
 
     val deviceMaxModelTier = when {
-        hardware.totalPhysicalRamBytes >= 40L * 1024 * 1024 * 1024 -> "Up to 32B+ Eligible"
-        hardware.totalPhysicalRamBytes >= 12L * 1024 * 1024 * 1024 -> "Up to 8B–14B Eligible"
-        hardware.totalPhysicalRamBytes >= 6L * 1024 * 1024 * 1024 -> "Up to 4B Eligible"
-        else -> "Up to 1B–2B Eligible"
+        hardware.totalPhysicalRamBytes >= 40L * 1024 * 1024 * 1024 -> "32B+ Eligible"
+        hardware.totalPhysicalRamBytes >= 12L * 1024 * 1024 * 1024 -> "8B–14B Eligible"
+        hardware.totalPhysicalRamBytes >= 6L * 1024 * 1024 * 1024 -> "Up to 4B"
+        else -> "Up to 1B–2B"
     }
 
     LazyColumn(
@@ -95,7 +90,7 @@ fun HomeScreen(
             .fillMaxSize()
             .testTag("home_screen"),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
             HeroWorkstationBanner(
@@ -116,7 +111,6 @@ fun HomeScreen(
                     subtitle = "of ${ModelCompatibilityManager.formatBytes(hardware.totalPhysicalRamBytes)} total",
                     progress = usedRamRatio,
                     icon = Icons.Default.Memory,
-                    accentColor = if (hardware.isLowMemorySystemFlag) CrimsonAlert else MaterialTheme.colorScheme.primary,
                     modifier = Modifier
                         .weight(1f)
                         .clickable { onNavigateToDevice() }
@@ -127,7 +121,6 @@ fun HomeScreen(
                     subtitle = "Models: ${ModelCompatibilityManager.formatBytes(hardware.downloadedModelsStorageBytes)}",
                     progress = usedStorageRatio,
                     icon = Icons.Default.Storage,
-                    accentColor = EmeraldMint,
                     modifier = Modifier
                         .weight(1f)
                         .clickable { onNavigateToDevice() }
@@ -136,18 +129,20 @@ fun HomeScreen(
         }
 
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Device Compatibility Profile", style = MaterialTheme.typography.titleMedium)
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Hardware Profile", style = MaterialTheme.typography.titleMedium)
                             Text(
                                 "${hardware.deviceName} · ${hardware.cpuArchitecture} · ${hardware.cpuCores} cores",
                                 style = MaterialTheme.typography.bodySmall,
@@ -167,12 +162,12 @@ fun HomeScreen(
                         )
                         AssistChip(
                             onClick = onNavigateToChat,
-                            label = { Text("Open AI Chat") },
+                            label = { Text("AI Chat") },
                             leadingIcon = { Icon(Icons.Default.Bolt, null, Modifier.size(16.dp)) }
                         )
                         AssistChip(
                             onClick = onNavigateToMcp,
-                            label = { Text("$runningMcp/${mcpStatuses.size} MCP Running") },
+                            label = { Text("$runningMcp/${mcpStatuses.size} MCP Ready") },
                             leadingIcon = { Icon(Icons.Default.Hub, null, Modifier.size(16.dp)) }
                         )
                     }
@@ -181,9 +176,9 @@ fun HomeScreen(
         }
 
         item {
-            SectionHeader("Quick Deterministic Documents")
+            SectionHeader("Quick Documents")
             Text(
-                "Create verified Excel, Word, PDF & PowerPoint files without needing a large LLM.",
+                "Deterministic Excel, Word, PDF & PowerPoint exports on-device.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -209,12 +204,15 @@ fun HomeScreen(
             )
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(mcpStatuses, key = { it.serverId }) { srv ->
-                    ElevatedCard(
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
                             .width(190.dp)
                             .clickable { onNavigateToMcp() }
                     ) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             StatusDotPill(
                                 label = if (srv.isRunning) "127.0.0.1" else "Stopped",
                                 active = srv.isRunning
@@ -229,20 +227,21 @@ fun HomeScreen(
 
         item {
             SectionHeader(
-                title = "Recent Autonomous Tasks",
+                title = "Recent Agent Tasks",
                 actionLabel = "Agent Mode",
                 onAction = onNavigateToAgent
             )
             if (recentTasks.isEmpty()) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("No agent tasks recorded yet.", style = MaterialTheme.typography.titleSmall)
-                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            "Launch Agent Mode to chain local file, Excel, PDF, Python, and Gmail draft workflows.",
+                            "Run Agent Mode to chain local files, Excel, PDF, Python, and Gmail drafts.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -251,18 +250,20 @@ fun HomeScreen(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     recentTasks.take(4).forEach { task ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { onNavigateToAgent() }
                         ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(task.status, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    Text(task.status, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
                                     task.activeTool?.let {
                                         Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
@@ -295,7 +296,7 @@ fun DeviceMonitorScreen(
             .fillMaxSize()
             .testTag("device_monitor_screen"),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
             Row(
@@ -303,10 +304,10 @@ fun DeviceMonitorScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("Hardware & Memory Telemetry", style = MaterialTheme.typography.headlineSmall)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Hardware & Memory", style = MaterialTheme.typography.headlineSmall)
                     Text(
-                        "Strict physical RAM reporting (virtual/extended RAM excluded)",
+                        "Physical RAM only (virtual/extended RAM excluded)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -335,7 +336,6 @@ fun DeviceMonitorScreen(
                         (hardware.appRamUsedBytes.toFloat() / hardware.totalPhysicalRamBytes.toFloat()).coerceIn(0f, 1f)
                     } else 0f,
                     icon = Icons.Default.DeveloperBoard,
-                    accentColor = if (hardware.isLowMemorySystemFlag) CrimsonAlert else EmeraldMint,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -349,7 +349,6 @@ fun DeviceMonitorScreen(
                     subtitle = "Capacity: ${ModelCompatibilityManager.formatBytes(hardware.totalStorageBytes)}",
                     progress = usedStorageRatio,
                     icon = Icons.Default.Storage,
-                    accentColor = EmeraldMint,
                     modifier = Modifier.weight(1f)
                 )
                 MetricGaugeCard(
@@ -360,84 +359,97 @@ fun DeviceMonitorScreen(
                         (hardware.downloadedModelsStorageBytes.toFloat() / hardware.totalStorageBytes.toFloat()).coerceIn(0f, 1f)
                     } else 0f,
                     icon = Icons.Default.Hub,
-                    accentColor = AmberCaution,
                     modifier = Modifier.weight(1f)
                 )
             }
         }
 
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Active Inference Runtime", style = MaterialTheme.typography.titleMedium)
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                     TelemetryRow("Active Model", inferenceState.activeModel?.displayName ?: "None loaded")
-                    TelemetryRow("Selected Backend", inferenceState.activeBackend?.label ?: "Standby")
-                    TelemetryRow("Estimated Model RAM", ModelCompatibilityManager.formatBytes(inferenceState.estimatedModelRamBytes))
-                    TelemetryRow("Runtime App Consumption", ModelCompatibilityManager.formatBytes(hardware.appRamUsedBytes))
+                    TelemetryRow("Backend", inferenceState.activeBackend?.label ?: "Standby")
+                    TelemetryRow("Est. Model RAM", ModelCompatibilityManager.formatBytes(inferenceState.estimatedModelRamBytes))
+                    TelemetryRow("App Consumption", ModelCompatibilityManager.formatBytes(hardware.appRamUsedBytes))
                     TelemetryRow("State", when {
-                        inferenceState.isLoading -> "Loading weights..."
-                        inferenceState.isGenerating -> "Generating tokens..."
+                        inferenceState.isLoading -> "Loading weights…"
+                        inferenceState.isGenerating -> "Generating tokens…"
                         inferenceState.isReady -> "Ready (Offline)"
                         else -> "Unloaded"
                     })
                     inferenceState.memoryPressureWarning?.let { warn ->
-                        Text(warn, style = MaterialTheme.typography.bodySmall, color = AmberCaution)
+                        Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
                     }
                 }
             }
         }
 
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("SoC, GPU & Acceleration", style = MaterialTheme.typography.titleMedium)
-                    TelemetryRow("Manufacturer / Model", "${hardware.manufacturer} ${hardware.model}")
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                    TelemetryRow("Device", "${hardware.manufacturer} ${hardware.model}")
                     TelemetryRow("Android OS", "Android ${hardware.androidVersion} (API ${hardware.apiLevel})")
-                    TelemetryRow("CPU Architecture", "${hardware.cpuArchitecture} (${hardware.supportedAbis.joinToString()})")
+                    TelemetryRow("CPU Arch", "${hardware.cpuArchitecture} (${hardware.supportedAbis.joinToString()})")
                     TelemetryRow("CPU Cores", "${hardware.cpuCores} logical cores")
-                    TelemetryRow("GPU Renderer", "${hardware.gpuRenderer} (${hardware.gpuVendor})")
-                    TelemetryRow("Vulkan / OpenCL", "Vulkan=${hardware.hasVulkanSupport} (lvl ${hardware.vulkanHardwareLevel}) · OpenCL=${hardware.hasOpenClHint}")
-                    TelemetryRow("Supported Backends", hardware.supportedBackends.joinToString { it.label })
+                    TelemetryRow("GPU", "${hardware.gpuRenderer} (${hardware.gpuVendor})")
+                    TelemetryRow("Acceleration", "Vulkan=${hardware.hasVulkanSupport} (lvl ${hardware.vulkanHardwareLevel}) · OpenCL=${hardware.hasOpenClHint}")
+                    TelemetryRow("Backends", hardware.supportedBackends.joinToString { it.label })
                 }
             }
         }
 
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.weight(1f)
                 ) {
                     Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             Icons.Default.Thermostat,
-                            null,
-                            tint = if (hardware.thermalStatus.isThrottlingRisk) AmberCaution else EmeraldMint
+                            contentDescription = "Thermal",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text("Thermal", style = MaterialTheme.typography.labelMedium)
+                            Text("Thermal", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(hardware.thermalStatus.label, style = MaterialTheme.typography.titleSmall)
                         }
                     }
                 }
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.weight(1f)
                 ) {
                     Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.BatteryChargingFull, null, tint = MaterialTheme.colorScheme.primary)
+                        Icon(
+                            Icons.Default.BatteryChargingFull,
+                            contentDescription = "Battery",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text("Battery", style = MaterialTheme.typography.labelMedium)
+                            Text("Battery", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
-                                "${hardware.batteryLevelPercent}% · ${if (hardware.isCharging) "Charging" else "On Battery"} · ${hardware.batteryTemperatureC}°C",
+                                "${hardware.batteryLevelPercent}% · ${if (hardware.isCharging) "Charging" else "Battery"} · ${hardware.batteryTemperatureC}°C",
                                 style = MaterialTheme.typography.titleSmall
                             )
                         }
@@ -447,12 +459,15 @@ fun DeviceMonitorScreen(
         }
 
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Compatibility Policy Matrix", style = MaterialTheme.typography.titleMedium)
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                     PolicyLine("<= 1B", "Allowed on compatible low-memory devices after RAM & storage check.")
                     PolicyLine("1B – 4B", "Allowed when weight + KV cache + overhead + margin fit physical RAM.")
                     PolicyLine("4B – 8B", "Requires memory fit plus core count, GPU, and thermal checks.")
@@ -474,13 +489,13 @@ private fun TelemetryRow(label: String, value: String) {
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(0.42f)
+            modifier = Modifier.weight(0.40f)
         )
         Text(
             text = value,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(0.58f)
+            modifier = Modifier.weight(0.60f)
         )
     }
 }
@@ -488,7 +503,13 @@ private fun TelemetryRow(label: String, value: String) {
 @Composable
 private fun PolicyLine(tier: String, desc: String) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(tier, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.width(64.dp))
+        Text(
+            tier,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.width(64.dp)
+        )
         Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

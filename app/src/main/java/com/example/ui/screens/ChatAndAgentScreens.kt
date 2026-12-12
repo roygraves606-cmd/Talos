@@ -1,8 +1,15 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,26 +19,30 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +52,8 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,7 +64,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.agent.AgentRunStatus
@@ -65,10 +81,8 @@ import com.example.inference.InferenceRuntimeState
 import com.example.ui.ChatUiState
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusDotPill
-import com.example.ui.theme.AmberCaution
-import com.example.ui.theme.CrimsonAlert
-import com.example.ui.theme.EmeraldMint
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AiChatScreen(
     chatState: ChatUiState,
@@ -82,8 +96,10 @@ fun AiChatScreen(
     onUpdateSettings: (String, Double, Double, Int, Int) -> Unit,
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
+    onDismissError: () -> Unit,
     onGoToModels: () -> Unit
 ) {
+    val context = LocalContext.current
     var input by remember { mutableStateOf("") }
     var showSamplerDialog by remember { mutableStateOf(false) }
     var showModelSwitcher by remember { mutableStateOf(false) }
@@ -99,31 +115,42 @@ fun AiChatScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag("ai_chat_screen")
     ) {
-        // Top model & conversation bar
+        // Minimal Model Selector & Session Controls Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f)
+            Surface(
+                onClick = { showModelSwitcher = true },
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.weight(1f, fill = false)
             ) {
-                StatusDotPill(
-                    label = inferenceState.activeModel?.displayName ?: "No Model Loaded",
-                    active = inferenceState.isReady
-                )
-                IconButton(onClick = { showModelSwitcher = true }) {
-                    Icon(Icons.Default.SwapHoriz, contentDescription = "Switch Local Model")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                ) {
+                    StatusDotPill(
+                        label = inferenceState.activeModel?.displayName ?: "No Model Loaded",
+                        active = inferenceState.isReady
+                    )
+                    Icon(
+                        Icons.Default.SwapHoriz,
+                        contentDescription = "Switch Local Model",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
                 }
             }
-            Row {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { showSamplerDialog = true }) {
-                    Icon(Icons.Default.Settings, contentDescription = "Inference Settings")
+                    Icon(Icons.Default.Tune, contentDescription = "Inference Settings")
                 }
                 IconButton(onClick = onNewConversation) {
                     Icon(Icons.Default.Add, contentDescription = "New Conversation")
@@ -135,7 +162,7 @@ fun AiChatScreen(
         if (conversations.size > 1) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(vertical = 4.dp)
+                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
             ) {
                 items(conversations, key = { it.id }) { conv ->
                     FilterChip(
@@ -148,60 +175,172 @@ fun AiChatScreen(
         }
 
         if (!inferenceState.isReady) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp)
             ) {
                 Row(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Load a downloaded .litertlm model to chat 100% offline.",
+                        "Load a downloaded .litertlm model to chat offline.",
                         style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
                     )
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedButton(onClick = if (downloadedModels.isEmpty()) onGoToModels else { { showModelSwitcher = true } }) {
-                        Text(if (downloadedModels.isEmpty()) "Get Model" else "Load")
+                    Spacer(Modifier.width(10.dp))
+                    OutlinedButton(
+                        onClick = if (downloadedModels.isEmpty()) onGoToModels else { { showModelSwitcher = true } },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Text(if (downloadedModels.isEmpty()) "Browse" else "Load")
                     }
                 }
             }
         }
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            items(messages, key = { it.id }) { msg ->
-                val isUser = msg.role == "user"
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+        // Chat Transcript or Minimal Empty State
+        if (messages.isEmpty() && chatState.streamingReply.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .widthIn(max = 360.dp)
+                        .padding(horizontal = 16.dp)
                 ) {
-                    Surface(
-                        color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        shape = MaterialTheme.shapes.medium,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                        modifier = Modifier.fillMaxWidth(0.88f)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = if (isUser) "You" else (inferenceState.activeModel?.displayName ?: "LocalMind"),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(msg.content, style = MaterialTheme.typography.bodyMedium)
-                            if (!isUser && msg.inferenceMs > 0L) {
-                                Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = inferenceState.activeModel?.displayName ?: "LocalMind AI",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (inferenceState.isReady) {
+                            "100% offline inference · ${inferenceState.activeBackend?.label ?: "Local"}"
+                        } else {
+                            "Offline-first on-device LLM workstation"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (inferenceState.isReady) {
+                        Spacer(Modifier.height(4.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                "Summarize key points cleanly",
+                                "Write a Python function to parse CSV",
+                                "Draft a concise project status update"
+                            ).forEach { starter ->
+                                Surface(
+                                    onClick = { onSendMessage(starter) },
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                                ) {
+                                    Text(
+                                        text = starter,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(messages, key = { it.id }) { msg ->
+                    val isUser = msg.role == "user"
+                    if (isUser) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(
+                                    topStart = 20.dp,
+                                    topEnd = 20.dp,
+                                    bottomStart = 20.dp,
+                                    bottomEnd = 4.dp
+                                ),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.widthIn(max = 310.dp)
+                            ) {
                                 Text(
-                                    "${msg.tokenCount} words · ${msg.inferenceMs} ms",
+                                    text = msg.content,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = inferenceState.activeModel?.displayName ?: "LocalMind",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                IconButton(
+                                    onClick = {
+                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cb?.setPrimaryClip(ClipData.newPlainText("Assistant Reply", msg.content))
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = "Copy response",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = msg.content,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (msg.inferenceMs > 0L) {
+                                Text(
+                                    text = "${msg.tokenCount} words · ${msg.inferenceMs} ms",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -209,63 +348,152 @@ fun AiChatScreen(
                         }
                     }
                 }
-            }
 
-            if (chatState.streamingReply.isNotEmpty()) {
-                item {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = MaterialTheme.shapes.medium,
-                        border = BorderStroke(1.dp, EmeraldMint.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth(0.88f)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text("Streaming locally...", style = MaterialTheme.typography.labelSmall, color = EmeraldMint)
-                            Spacer(Modifier.height(4.dp))
-                            Text(chatState.streamingReply, style = MaterialTheme.typography.bodyMedium)
+                if (chatState.streamingReply.isNotEmpty()) {
+                    item {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Generating locally…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = chatState.streamingReply,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
+        // Dismissible Monochrome Error Banner
         chatState.error?.let { err ->
-            Text(err, color = CrimsonAlert, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 4.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismissError) {
+                        Text("Dismiss")
+                    }
+                }
+            }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Floating Pill Composer
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(28.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                placeholder = { Text("Ask your offline model...") },
-                maxLines = 4,
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("chat_input")
-            )
-            if (inferenceState.isGenerating) {
-                Button(
-                    onClick = onStopGeneration,
-                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAlert),
-                    modifier = Modifier.testTag("chat_stop_btn")
-                ) {
-                    Icon(Icons.Default.Stop, contentDescription = "Stop Generation")
-                }
-            } else {
-                Button(
-                    onClick = {
-                        val txt = input
-                        input = ""
-                        onSendMessage(txt)
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                TextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = {
+                        Text(
+                            "Message local model…",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     },
-                    enabled = inferenceState.isReady && input.isNotBlank(),
-                    modifier = Modifier.testTag("chat_send_btn")
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send Message")
+                    maxLines = 4,
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("chat_input")
+                )
+                Spacer(Modifier.width(4.dp))
+                if (inferenceState.isGenerating) {
+                    Surface(
+                        onClick = onStopGeneration,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .padding(bottom = 4.dp)
+                            .size(44.dp)
+                            .testTag("chat_stop_btn")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Default.Stop,
+                                contentDescription = "Stop Generation",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                } else {
+                    val canSend = inferenceState.isReady && input.isNotBlank()
+                    Surface(
+                        onClick = {
+                            val txt = input
+                            input = ""
+                            onSendMessage(txt)
+                        },
+                        enabled = canSend,
+                        shape = CircleShape,
+                        color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .padding(bottom = 4.dp)
+                            .size(44.dp)
+                            .testTag("chat_send_btn")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "Send Message",
+                                tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -280,7 +508,7 @@ fun AiChatScreen(
 
         AlertDialog(
             onDismissRequest = { showSamplerDialog = false },
-            title = { Text("LiteRT-LM Inference Controls") },
+            title = { Text("Inference Controls") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -296,7 +524,7 @@ fun AiChatScreen(
                     Slider(value = topP.toFloat(), onValueChange = { topP = it.toDouble() }, valueRange = 0.1f..1.0f)
                     Text("Top-K: $topK", style = MaterialTheme.typography.labelMedium)
                     Slider(value = topK.toFloat(), onValueChange = { topK = it.toInt() }, valueRange = 1f..80f)
-                    Text("Target Context Window: $ctx tokens", style = MaterialTheme.typography.labelMedium)
+                    Text("Context Window: $ctx tokens", style = MaterialTheme.typography.labelMedium)
                     Slider(value = ctx.toFloat(), onValueChange = { ctx = (it.toInt() / 512) * 512 }, valueRange = 1024f..8192f)
                 }
             },
@@ -318,18 +546,42 @@ fun AiChatScreen(
             title = { Text("Switch Local Model") },
             text = {
                 if (downloadedModels.isEmpty()) {
-                    Text("No downloaded .litertlm models yet. Download one in Models.")
+                    Text("No downloaded .litertlm models yet. Browse Hugging Face Hub in Models.")
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         downloadedModels.forEach { m ->
-                            OutlinedButton(
-                                onClick = {
-                                    onLoadModel(m, null)
-                                    showModelSwitcher = false
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                            val isCurrent = inferenceState.activeModel?.repoId == m.repoId && inferenceState.isReady
+                            Surface(
+                                color = if (isCurrent) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onLoadModel(m, null)
+                                        showModelSwitcher = false
+                                    }
                             ) {
-                                Text("${m.displayName} (${m.parameterBillions}B · ${m.quantization})")
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(m.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${String.format("%.1f", m.parameterBillions)}B · ${m.quantization}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (isCurrent) {
+                                        Icon(Icons.Default.Check, contentDescription = "Active", modifier = Modifier.size(18.dp))
+                                    }
+                                }
                             }
                         }
                     }
@@ -365,7 +617,7 @@ fun AgentModeScreen(
             .fillMaxSize()
             .testTag("agent_mode_screen"),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
             Row(
@@ -373,10 +625,10 @@ fun AgentModeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("Autonomous Agent Mode", style = MaterialTheme.typography.headlineSmall)
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text("Autonomous Agent", style = MaterialTheme.typography.headlineSmall)
                     Text(
-                        "Local LLM → Localhost MCP Client → Tool Execution → Final Verified Result",
+                        "Local LLM → Localhost MCP → Verified Result",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -390,24 +642,29 @@ fun AgentModeScreen(
 
         if (!isModelReady) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                    border = BorderStroke(1.dp, AmberCaution.copy(alpha = 0.5f)),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             "Load a compatible .litertlm model in Models before starting Agent reasoning.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = AmberCaution,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)
                         )
-                        Spacer(Modifier.width(8.dp))
-                        OutlinedButton(onClick = onGoToModels) { Text("Models") }
+                        Spacer(Modifier.width(10.dp))
+                        OutlinedButton(
+                            onClick = onGoToModels,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        ) { Text("Models") }
                     }
                 }
             }
@@ -417,29 +674,31 @@ fun AgentModeScreen(
             OutlinedTextField(
                 value = taskInput,
                 onValueChange = { taskInput = it },
-                label = { Text("Describe multi-step workflow...") },
+                label = { Text("Describe multi-step workflow…") },
                 minLines = 2,
                 maxLines = 4,
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("agent_task_input")
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(presets) { p ->
                     AssistChip(
                         onClick = { taskInput = p },
-                        label = { Text(p.take(42) + "...", maxLines = 1) }
+                        label = { Text(p.take(38) + "…", maxLines = 1) }
                     )
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = { onStartAgent(taskInput) },
                     enabled = taskInput.isNotBlank() &&
                         agentState.status != AgentRunStatus.RUNNING &&
                         agentState.status != AgentRunStatus.PREFLIGHT,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.testTag("agent_start_btn")
                 ) {
                     Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
@@ -450,9 +709,10 @@ fun AgentModeScreen(
                     agentState.status == AgentRunStatus.PREFLIGHT ||
                     agentState.status == AgentRunStatus.AWAITING_APPROVAL
                 ) {
-                    Button(
+                    OutlinedButton(
                         onClick = onCancelAgent,
-                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonAlert),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier.testTag("agent_stop_btn")
                     ) {
                         Icon(Icons.Default.Stop, null, Modifier.size(18.dp))
@@ -466,9 +726,10 @@ fun AgentModeScreen(
         // Explicit Permission Confirmation Card (Email Send, File Delete, Python Execution)
         agentState.pendingApproval?.let { approval ->
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
-                    border = BorderStroke(1.5.dp, AmberCaution),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("agent_approval_card")
@@ -477,12 +738,14 @@ fun AgentModeScreen(
                         Text(
                             "Permission Required · ${approval.toolName}",
                             style = MaterialTheme.typography.titleMedium,
-                            color = AmberCaution
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(approval.prompt, style = MaterialTheme.typography.bodyMedium)
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
                                 onClick = { onApproveAction(true) },
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.testTag("agent_approve_btn")
                             ) {
                                 Icon(Icons.Default.Check, null, Modifier.size(16.dp))
@@ -491,6 +754,8 @@ fun AgentModeScreen(
                             }
                             OutlinedButton(
                                 onClick = { onApproveAction(false) },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 modifier = Modifier.testTag("agent_deny_btn")
                             ) {
                                 Icon(Icons.Default.Close, null, Modifier.size(16.dp))
@@ -511,12 +776,19 @@ fun AgentModeScreen(
 
         agentState.finalOutput?.let { out ->
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Final Result", style = MaterialTheme.typography.titleSmall, color = EmeraldMint)
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "Final Result",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                         Text(out, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
@@ -525,11 +797,18 @@ fun AgentModeScreen(
 
         agentState.errorMessage?.let { err ->
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(err, style = MaterialTheme.typography.bodySmall, color = CrimsonAlert, modifier = Modifier.padding(14.dp))
+                    Text(
+                        err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(14.dp)
+                    )
                 }
             }
         }
@@ -537,31 +816,33 @@ fun AgentModeScreen(
         if (agentState.steps.isNotEmpty()) {
             item { SectionHeader("Execution Timeline") }
             items(agentState.steps, key = { it.index }) { step ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("${step.index}. ${step.title}", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                step.status.uppercase(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when (step.status) {
-                                    "done" -> EmeraldMint
-                                    "error" -> CrimsonAlert
-                                    "awaiting_approval" -> AmberCaution
-                                    else -> MaterialTheme.colorScheme.primary
-                                }
+                                "${step.index}. ${step.title}",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StatusDotPill(
+                                label = step.status.uppercase(),
+                                active = step.status == "done" || step.status == "running"
                             )
                         }
                         step.toolInput?.let {
                             Text("Args: $it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         step.toolOutput?.let {
+                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                             Text("Output: $it", style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -572,14 +853,16 @@ fun AgentModeScreen(
         if (recentTasks.isNotEmpty()) {
             item { SectionHeader("Task History") }
             items(recentTasks.take(6), key = { it.id }) { t ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("${t.status} · ${t.prompt}", style = MaterialTheme.typography.titleSmall, maxLines = 2)
                         t.resultSummary?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

@@ -3,9 +3,11 @@ package com.example
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -13,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,17 +43,22 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -124,6 +133,19 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.DARK -> true
                 ThemeMode.LIGHT -> false
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
+            }
+
+            DisposableEffect(darkTheme) {
+                val barStyle = if (darkTheme) {
+                    SystemBarStyle.dark(AndroidColor.BLACK)
+                } else {
+                    SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE)
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle
+                )
+                onDispose {}
             }
 
             LocalMindTheme(darkTheme = darkTheme, dynamicColor = false) {
@@ -212,12 +234,15 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
             drawerState = drawerState,
             gesturesEnabled = !useRail,
             drawerContent = {
-                ModalDrawerSheet {
+                ModalDrawerSheet(
+                    drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    drawerContentColor = MaterialTheme.colorScheme.onSurface
+                ) {
                     Spacer(Modifier.height(16.dp))
                     Text(
                         text = "LocalMind AI",
                         style = MaterialTheme.typography.headlineSmall,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
                     )
                     Text(
                         text = "Offline AI Workstation",
@@ -226,6 +251,8 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
                     )
                     Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                    Spacer(Modifier.height(8.dp))
                     WORKSTATION_DESTINATIONS.forEach { item ->
                         val selected = currentDest?.hasRoute(item.route::class) == true
                         NavigationDrawerItem(
@@ -236,6 +263,13 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 navigateTo(item.route)
                             },
                             icon = { Icon(item.icon, contentDescription = item.label) },
+                            colors = NavigationDrawerItemDefaults.colors(
+                                selectedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
                             modifier = Modifier
                                 .padding(horizontal = 12.dp, vertical = 2.dp)
                                 .testTag("drawer_${item.tag}")
@@ -246,7 +280,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
         ) {
             Row(modifier = Modifier.fillMaxSize()) {
                 if (useRail) {
-                    NavigationRail(windowInsets = WindowInsets.safeDrawing) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        windowInsets = WindowInsets.safeDrawing
+                    ) {
                         Spacer(Modifier.height(8.dp))
                         WORKSTATION_DESTINATIONS.forEach { item ->
                             val selected = currentDest?.hasRoute(item.route::class) == true
@@ -255,67 +292,95 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onClick = { navigateTo(item.route) },
                                 icon = { Icon(item.icon, contentDescription = item.label) },
                                 label = { Text(item.shortLabel) },
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
                                 modifier = Modifier.testTag(item.tag)
                             )
                         }
                     }
+                    VerticalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                 }
 
                 Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
                     contentWindowInsets = WindowInsets.safeDrawing,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
-                        TopAppBar(
-                            title = { Text(currentTitle, style = MaterialTheme.typography.titleLarge) },
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.surface
-                            ),
-                            navigationIcon = {
-                                if (!useRail) {
-                                    IconButton(
-                                        onClick = { scope.launch { drawerState.open() } },
-                                        modifier = Modifier.testTag("open_drawer_btn")
-                                    ) {
-                                        Icon(Icons.Default.Menu, contentDescription = "Open Workstation Navigation")
+                        Column {
+                            TopAppBar(
+                                title = { Text(currentTitle, style = MaterialTheme.typography.titleLarge) },
+                                colors = TopAppBarDefaults.topAppBarColors(
+                                    containerColor = MaterialTheme.colorScheme.background,
+                                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                                    actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                navigationIcon = {
+                                    if (!useRail) {
+                                        IconButton(
+                                            onClick = { scope.launch { drawerState.open() } },
+                                            modifier = Modifier.testTag("open_drawer_btn")
+                                        ) {
+                                            Icon(Icons.Default.Menu, contentDescription = "Open Workstation Navigation")
+                                        }
+                                    }
+                                },
+                                actions = {
+                                    if (!useRail) {
+                                        IconButton(
+                                            onClick = { navigateTo(McpToolsRoute) },
+                                            modifier = Modifier.testTag("top_mcp_btn")
+                                        ) {
+                                            Icon(Icons.Default.Hub, contentDescription = "MCP Tools")
+                                        }
+                                        IconButton(
+                                            onClick = { navigateTo(DeviceMonitorRoute) },
+                                            modifier = Modifier.testTag("top_device_btn")
+                                        ) {
+                                            Icon(Icons.Default.Memory, contentDescription = "Device Monitor")
+                                        }
+                                        IconButton(
+                                            onClick = { navigateTo(SettingsRoute) },
+                                            modifier = Modifier.testTag("top_settings_btn")
+                                        ) {
+                                            Icon(Icons.Default.Settings, contentDescription = "Settings")
+                                        }
                                     }
                                 }
-                            },
-                            actions = {
-                                if (!useRail) {
-                                    IconButton(
-                                        onClick = { navigateTo(McpToolsRoute) },
-                                        modifier = Modifier.testTag("top_mcp_btn")
-                                    ) {
-                                        Icon(Icons.Default.Hub, contentDescription = "MCP Tools")
-                                    }
-                                    IconButton(
-                                        onClick = { navigateTo(DeviceMonitorRoute) },
-                                        modifier = Modifier.testTag("top_device_btn")
-                                    ) {
-                                        Icon(Icons.Default.Memory, contentDescription = "Device Monitor")
-                                    }
-                                    IconButton(
-                                        onClick = { navigateTo(SettingsRoute) },
-                                        modifier = Modifier.testTag("top_settings_btn")
-                                    ) {
-                                        Icon(Icons.Default.Settings, contentDescription = "Settings")
-                                    }
-                                }
-                            }
-                        )
+                            )
+                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                        }
                     },
                     bottomBar = {
                         if (!useRail) {
-                            NavigationBar {
-                                WORKSTATION_DESTINATIONS.filter { it.showInBottomBar }.forEach { item ->
-                                    val selected = currentDest?.hasRoute(item.route::class) == true
-                                    NavigationBarItem(
-                                        selected = selected,
-                                        onClick = { navigateTo(item.route) },
-                                        icon = { Icon(item.icon, contentDescription = item.label) },
-                                        label = { Text(item.shortLabel) },
-                                        modifier = Modifier.testTag(item.tag)
-                                    )
+                            Column {
+                                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                                NavigationBar(
+                                    containerColor = MaterialTheme.colorScheme.background,
+                                    tonalElevation = 0.dp
+                                ) {
+                                    WORKSTATION_DESTINATIONS.filter { it.showInBottomBar }.forEach { item ->
+                                        val selected = currentDest?.hasRoute(item.route::class) == true
+                                        NavigationBarItem(
+                                            selected = selected,
+                                            onClick = { navigateTo(item.route) },
+                                            icon = { Icon(item.icon, contentDescription = item.label) },
+                                            label = { Text(item.shortLabel) },
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                                indicatorColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                            ),
+                                            modifier = Modifier.testTag(item.tag)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -359,6 +424,7 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onUpdateSettings = viewModel::updateChatSettings,
                                 onSendMessage = viewModel::sendChatMessage,
                                 onStopGeneration = viewModel::stopChatGeneration,
+                                onDismissError = viewModel::clearChatError,
                                 onGoToModels = { navigateTo(ModelsRoute) }
                             )
                         }

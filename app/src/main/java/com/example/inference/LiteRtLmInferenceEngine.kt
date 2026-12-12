@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -242,7 +242,7 @@ class LiteRtLmInferenceEngine(
     fun generateStreaming(
         prompt: String,
         settings: InferenceSamplerSettings = currentSettings
-    ): Flow<String> = flow {
+    ): Flow<String> = channelFlow {
         val activeConv = withContext(engineDispatcher) {
             mutex.withLock {
                 if (!_state.value.isReady || engine == null) {
@@ -272,7 +272,7 @@ class LiteRtLmInferenceEngine(
                         activeConv.cancelProcess()
                         throw IllegalStateException("Memory pressure reached critical threshold; generation halted safely.")
                     }
-                    emit(chunk.toString())
+                    send(chunk.toString())
                 }
             }
         } catch (ce: CancellationException) {

@@ -447,6 +447,10 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         LocalInferenceService.stop(app)
     }
 
+    fun clearChatError() {
+        _chatUi.update { it.copy(error = null) }
+    }
+
     // ---- Agent Mode ----
 
     fun startAgent(prompt: String) {
