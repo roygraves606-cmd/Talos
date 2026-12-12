@@ -180,7 +180,7 @@ class CharacterGeneratorService(
         rating: CharacterRating,
         existingDraft: RoleplayCharacterDraft
     ): RoleplayCharacterDraft {
-        val jsonBlock = extractJsonObject(rawOutput)
+        val jsonBlock = extractBalancedJsonObject(rawOutput)
         val obj = runCatching {
             if (jsonBlock != null) CharacterJson.codec.parseToJsonElement(jsonBlock) as? JsonObject else null
         }.getOrNull()
@@ -191,7 +191,6 @@ class CharacterGeneratorService(
         }
 
         if (obj == null) {
-            // Resilient fallback if a tiny quantized model returned plain text instead of strict JSON
             val cleanText = rawOutput.trim()
             return existingDraft.copy(
                 displayName = fallbackName.take(RoleplayCharacterDraft.MAX_NAME_CHARS),
@@ -206,7 +205,16 @@ class CharacterGeneratorService(
             )
         }
 
-        fun str(key: String): String = obj[key]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        fun elementToText(elem: kotlinx.serialization.json.JsonElement?): String {
+            return when (elem) {
+                is kotlinx.serialization.json.JsonPrimitive -> elem.contentOrNull?.trim().orEmpty()
+                is JsonArray -> elem.joinToString("\n") { elementToText(it) }.trim()
+                is JsonObject -> elem.entries.joinToString("\n") { (k, v) -> "$k: ${elementToText(v)}" }.trim()
+                else -> ""
+            }
+        }
+
+        fun str(key: String): String = elementToText(obj[key])
 
         val displayName = str("displayName").ifBlank { str("realName") }.ifBlank { fallbackName }
             .take(RoleplayCharacterDraft.MAX_NAME_CHARS)
@@ -214,7 +222,7 @@ class CharacterGeneratorService(
         val introduction = str("introduction").ifBlank { description }.take(RoleplayCharacterDraft.MAX_INTRO_CHARS)
 
         val tags = (obj["tags"] as? JsonArray)
-            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+            ?.map { elementToText(it) }
             ?.filter { it.isNotBlank() }
             ?.distinct()
             ?.take(RoleplayCharacterDraft.MAX_TAGS)
@@ -222,21 +230,21 @@ class CharacterGeneratorService(
 
         val dialogues = (obj["exampleDialogues"] as? JsonArray)?.mapNotNull { elem ->
             val dObj = elem as? JsonObject ?: return@mapNotNull null
-            val u = dObj["user"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val c = dObj["character"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val u = elementToText(dObj["user"])
+            val c = elementToText(dObj["character"])
             if (u.isBlank() && c.isBlank()) null else ExampleDialogueTurn(user = u, character = c)
         } ?: emptyList()
 
         val alternates = (obj["alternateFirstMessages"] as? JsonArray)
-            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+            ?.map { elementToText(it) }
             ?.filter { it.isNotBlank() }
             ?.map { it.take(RoleplayCharacterDraft.MAX_FIRST_MESSAGE_CHARS) }
             ?: emptyList()
 
         val lorebook = (obj["lorebook"] as? JsonArray)?.mapNotNull { elem ->
             val lObj = elem as? JsonObject ?: return@mapNotNull null
-            val k = lObj["key"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val v = lObj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val k = elementToText(lObj["key"])
+            val v = elementToText(lObj["value"])
             if (k.isBlank() || v.isBlank()) null else LorebookEntry(key = k, value = v)
         } ?: emptyList()
 
@@ -249,19 +257,47 @@ class CharacterGeneratorService(
             tags = tags,
             creatorsNote = str("creatorsNote").take(RoleplayCharacterDraft.MAX_CREATORS_NOTE_CHARS),
             personality = str("personality").ifBlank { description }.take(RoleplayCharacterDraft.MAX_PERSONALITY_CHARS),
-            scenario = str("scenario").take(RoleplayCharacterDraft.MAX_SCENARIO_CHARS),
+            scenario = str("scenario").ifBlank { "You meet {{char}} in a scene shaped by: $description" }.take(RoleplayCharacterDraft.MAX_SCENARIO_CHARS),
             exampleDialogues = dialogues,
-            firstMessage = str("firstMessage").take(RoleplayCharacterDraft.MAX_FIRST_MESSAGE_CHARS),
+            firstMessage = str("firstMessage").ifBlank { "*looks up as {{user}} approaches.* \"Hello, {{user}}.\"" }.take(RoleplayCharacterDraft.MAX_FIRST_MESSAGE_CHARS),
             alternateFirstMessages = alternates,
             lorebook = lorebook,
             systemPrompt = str("systemPrompt").ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT }
         )
     }
 
-    private fun extractJsonObject(raw: String): String? {
-        val start = raw.indexOf('{')
-        val end = raw.lastIndexOf('}')
-        if (start < 0 || end <= start) return null
-        return raw.substring(start, end + 1)
+    private fun extractBalancedJsonObject(raw: String): String? {
+        val cleaned = raw.trim()
+        var start = -1
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in cleaned.indices) {
+            val ch = cleaned[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                if (ch == '{') {
+                    if (depth == 0) start = i
+                    depth++
+                } else if (ch == '}' && depth > 0) {
+                    depth--
+                    if (depth == 0 && start >= 0) {
+                        return cleaned.substring(start, i + 1)
+                    }
+                }
+            }
+        }
+        return null
     }
 }

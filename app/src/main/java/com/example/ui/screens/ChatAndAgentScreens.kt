@@ -880,23 +880,64 @@ fun AiChatScreen(
     }
 }
 
+private data class AgentWorkflowPreset(
+    val tag: String,
+    val title: String,
+    val subtitle: String,
+    val prompt: String
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AgentModeScreen(
     agentState: AgentUiState,
     recentTasks: List<AgentTaskEntity>,
-    isModelReady: Boolean,
+    downloadedModels: List<DownloadedModelEntity>,
+    inferenceState: InferenceRuntimeState,
+    onLoadModel: (DownloadedModelEntity, InferenceBackendCapability?) -> Unit,
     onStartAgent: (String) -> Unit,
     onApproveAction: (Boolean) -> Unit,
     onCancelAgent: () -> Unit,
+    onClearAgent: () -> Unit,
+    onOpenFiles: () -> Unit,
     onGoToModels: () -> Unit
 ) {
+    val context = LocalContext.current
     var taskInput by remember { mutableStateOf("") }
-    val presets = listOf(
-        "Read workspace EMI Excel, calculate monthly totals, create a PDF report, and save a Gmail draft",
-        "Inspect device memory, thermal, and storage via Device MCP and generate a PDF summary",
-        "Run a Python script to compute compound interest for 500000 at 9.5% and save CSV",
-        "Prepare an EMI payment reminder email and save as a Gmail draft for confirmation"
-    )
+    var showModelPicker by remember { mutableStateOf(false) }
+
+    val presets = remember {
+        listOf(
+            AgentWorkflowPreset(
+                tag = "PDF",
+                title = "Device Health Report",
+                subtitle = "Inspect RAM, thermal & storage and save a PDF",
+                prompt = "Inspect device memory, thermal, and storage via Device MCP and generate a PDF summary"
+            ),
+            AgentWorkflowPreset(
+                tag = "XLSX",
+                title = "EMI Loan Workbook",
+                subtitle = "Compute monthly totals & export Excel + PDF",
+                prompt = "Read workspace EMI Excel, calculate monthly totals, create a PDF report, and save a Gmail draft"
+            ),
+            AgentWorkflowPreset(
+                tag = "PYTHON",
+                title = "Compound Interest Calc",
+                subtitle = "Run offline Python math & export CSV",
+                prompt = "Run a Python script to compute compound interest for 500000 at 9.5% and save CSV"
+            ),
+            AgentWorkflowPreset(
+                tag = "GMAIL",
+                title = "Payment Reminder Draft",
+                subtitle = "Compose a structured Gmail draft with approval",
+                prompt = "Prepare an EMI payment reminder email and save as a Gmail draft for confirmation"
+            )
+        )
+    }
+
+    val isBusy = agentState.status == AgentRunStatus.RUNNING ||
+        agentState.status == AgentRunStatus.PREFLIGHT ||
+        agentState.status == AgentRunStatus.AWAITING_APPROVAL
 
     LazyColumn(
         modifier = Modifier
@@ -905,6 +946,7 @@ fun AgentModeScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Header + Status Pill
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -920,90 +962,221 @@ fun AgentModeScreen(
                     )
                 }
                 StatusDotPill(
-                    label = agentState.status.name,
-                    active = agentState.status == AgentRunStatus.RUNNING || agentState.status == AgentRunStatus.PREFLIGHT
+                    label = agentState.status.name.replace('_', ' '),
+                    active = isBusy
                 )
             }
         }
 
-        if (!isModelReady) {
-            item {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.fillMaxWidth()
+        // Inline Model Readiness & 1-Tap Load/Switch Card
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(
+                    width = if (inferenceState.isReady) 1.dp else 1.dp,
+                    color = if (inferenceState.isReady) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            "Load a compatible .litertlm model in Models before starting Agent reasoning.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f)
+                            text = when {
+                                inferenceState.isLoading -> "Loading ${inferenceState.activeModel?.displayName ?: "Model"}…"
+                                inferenceState.isReady -> "Ready · ${inferenceState.activeModel?.displayName ?: "Local Model"}"
+                                downloadedModels.isNotEmpty() -> "Auto-load ready (${downloadedModels.first().displayName})"
+                                else -> "No local .litertlm model downloaded"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.width(10.dp))
-                        OutlinedButton(
-                            onClick = onGoToModels,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                        ) { Text("Models") }
+                        Text(
+                            text = when {
+                                inferenceState.isReady -> inferenceState.activeBackend?.label ?: "Local Runtime"
+                                downloadedModels.isNotEmpty() -> "Tap Run Agent to auto-load, or pick a model."
+                                else -> "Download a compatible model to run Agent workflows."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    when {
+                        downloadedModels.isEmpty() -> {
+                            OutlinedButton(
+                                onClick = onGoToModels,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) { Text("Models") }
+                        }
+                        inferenceState.isLoading -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        else -> {
+                            OutlinedButton(
+                                onClick = { showModelPicker = true },
+                                enabled = !isBusy,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (inferenceState.isReady) "Switch" else "Load")
+                            }
+                        }
                     }
                 }
             }
         }
 
+        // Quick Workflow Preset Cards
         item {
-            OutlinedTextField(
-                value = taskInput,
-                onValueChange = { taskInput = it },
-                label = { Text("Describe multi-step workflow…") },
-                minLines = 2,
-                maxLines = 4,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("agent_task_input")
-            )
-            Spacer(Modifier.height(10.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(presets) { p ->
-                    AssistChip(
-                        onClick = { taskInput = p },
-                        label = { Text(p.take(38) + "…", maxLines = 1) }
-                    )
+            SectionHeader("Quick Workflows")
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(presets, key = { it.title }) { preset ->
+                    Surface(
+                        onClick = { taskInput = preset.prompt },
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (taskInput == preset.prompt) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                        ),
+                        modifier = Modifier.width(210.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Text(
+                                    text = preset.tag,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                            Text(
+                                text = preset.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = preset.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = { onStartAgent(taskInput) },
-                    enabled = taskInput.isNotBlank() &&
-                        agentState.status != AgentRunStatus.RUNNING &&
-                        agentState.status != AgentRunStatus.PREFLIGHT,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.testTag("agent_start_btn")
-                ) {
-                    Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Run Agent")
-                }
-                if (agentState.status == AgentRunStatus.RUNNING ||
-                    agentState.status == AgentRunStatus.PREFLIGHT ||
-                    agentState.status == AgentRunStatus.AWAITING_APPROVAL
-                ) {
-                    OutlinedButton(
-                        onClick = onCancelAgent,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.testTag("agent_stop_btn")
+        }
+
+        // Task Input & Action Row
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = taskInput,
+                        onValueChange = { taskInput = it },
+                        label = { Text("What should the agent do?") },
+                        placeholder = { Text("e.g. Summarize workspace files into a PDF report…") },
+                        minLines = 2,
+                        maxLines = 5,
+                        trailingIcon = if (taskInput.isNotEmpty() && !isBusy) {
+                            {
+                                IconButton(onClick = { taskInput = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear prompt")
+                                }
+                            }
+                        } else null,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("agent_task_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Stop, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Stop")
+                        Button(
+                            onClick = { onStartAgent(taskInput) },
+                            enabled = taskInput.isNotBlank() && !isBusy && (inferenceState.isReady || downloadedModels.isNotEmpty()),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("agent_start_btn")
+                        ) {
+                            Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isBusy) "Running…" else "Run Agent")
+                        }
+                        if (isBusy) {
+                            OutlinedButton(
+                                onClick = onCancelAgent,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.testTag("agent_stop_btn")
+                            ) {
+                                Icon(Icons.Default.Stop, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Stop")
+                            }
+                        } else if (agentState.status != AgentRunStatus.IDLE) {
+                            OutlinedButton(
+                                onClick = onClearAgent,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isBusy) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp)
+                                    .clip(RoundedCornerShape(1.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                            )
+                            Text(
+                                text = agentState.activeTool?.let { "Executing MCP tool: $it" }
+                                    ?: agentState.steps.lastOrNull()?.title
+                                    ?: "Preparing workstation agent…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -1022,17 +1195,35 @@ fun AgentModeScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            "Permission Required · ${approval.toolName}",
+                            "Approval Required · ${approval.toolName}",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(approval.prompt, style = MaterialTheme.typography.bodyMedium)
+                        if (approval.arguments.isNotEmpty()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    approval.arguments.entries.take(5).forEach { (k, v) ->
+                                        Text(
+                                            text = "$k: ${v.take(160)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
                                 onClick = { onApproveAction(true) },
                                 shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.testTag("agent_approve_btn")
+                                modifier = Modifier.weight(1f).testTag("agent_approve_btn")
                             ) {
                                 Icon(Icons.Default.Check, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -1042,7 +1233,7 @@ fun AgentModeScreen(
                                 onClick = { onApproveAction(false) },
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                modifier = Modifier.testTag("agent_deny_btn")
+                                modifier = Modifier.weight(1f).testTag("agent_deny_btn")
                             ) {
                                 Icon(Icons.Default.Close, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -1054,28 +1245,69 @@ fun AgentModeScreen(
             }
         }
 
-        agentState.activeTool?.let { tool ->
-            item {
-                StatusDotPill(label = "Active Tool: $tool", active = true)
-            }
-        }
-
+        // Final Result Card + Created Files Shortcuts
         agentState.finalOutput?.let { out ->
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            "Final Result",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Final Result",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Agent Result", out))
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.ContentCopy,
+                                    contentDescription = "Copy Final Result",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                         Text(out, style = MaterialTheme.typography.bodyMedium)
+                        if (agentState.createdFiles.isNotEmpty()) {
+                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                            Text(
+                                "Created / Updated Workspace Files",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                agentState.createdFiles.forEach { filePath ->
+                                    AssistChip(
+                                        onClick = onOpenFiles,
+                                        label = { Text(filePath, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onOpenFiles,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Text("Open Files Tab")
+                            }
+                        }
                     }
                 }
             }
@@ -1139,9 +1371,10 @@ fun AgentModeScreen(
         }
 
         if (recentTasks.isNotEmpty()) {
-            item { SectionHeader("Task History") }
+            item { SectionHeader("Recent Workflows (Tap to Reuse)") }
             items(recentTasks.take(6), key = { it.id }) { t ->
                 Surface(
+                    onClick = { if (!isBusy) taskInput = t.prompt },
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -1150,7 +1383,20 @@ fun AgentModeScreen(
                         .animateItem(fadeInSpec = tween(200), fadeOutSpec = tween(150))
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("${t.status} · ${t.prompt}", style = MaterialTheme.typography.titleSmall, maxLines = 2)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                t.prompt,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            StatusDotPill(label = t.status, active = t.status == "COMPLETED")
+                        }
                         t.resultSummary?.let {
                             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
                         }
@@ -1158,5 +1404,54 @@ fun AgentModeScreen(
                 }
             }
         }
+    }
+
+    if (showModelPicker) {
+        AlertDialog(
+            onDismissRequest = { showModelPicker = false },
+            title = { Text("Select Agent Model") },
+            text = {
+                if (downloadedModels.isEmpty()) {
+                    Text("No downloaded .litertlm models yet.")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        downloadedModels.forEach { m ->
+                            val isCurrent = inferenceState.activeModel?.repoId == m.repoId && inferenceState.isReady
+                            Surface(
+                                onClick = {
+                                    onLoadModel(m, InferenceBackendCapability.CPU)
+                                    showModelPicker = false
+                                },
+                                color = if (isCurrent) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(m.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${String.format("%.1f", m.parameterBillions)}B · ${m.quantization}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (isCurrent) {
+                                        Icon(Icons.Default.Check, contentDescription = "Active", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showModelPicker = false }) { Text("Close") }
+            }
+        )
     }
 }

@@ -46,7 +46,10 @@ data class RoleplayCharacterDraft(
     val firstMessage: String = "",
     val alternateFirstMessages: List<String> = emptyList(),
     val lorebook: List<LorebookEntry> = emptyList(),
-    val systemPrompt: String = DEFAULT_ROLEPLAY_SYSTEM_PROMPT
+    val systemPrompt: String = DEFAULT_ROLEPLAY_SYSTEM_PROMPT,
+    val description: String = "",
+    val postHistoryInstructions: String = "",
+    val extensionsJson: String = "{}"
 ) {
     val effectiveCharName: String
         get() = realName.trim().ifBlank { displayName.trim() }.ifBlank { "Character" }
@@ -60,27 +63,30 @@ data class RoleplayCharacterDraft(
             displayName = cleanDisplay,
             introduction = introduction.trim().take(MAX_INTRO_CHARS),
             rating = rating.label,
-            tagsJson = json.encodeToString(tags.take(MAX_TAGS)),
+            tagsJson = json.encodeToString(tags.take(MAX_TAGS_STORAGE)),
             creatorsNote = creatorsNote.trim().take(MAX_CREATORS_NOTE_CHARS),
             avatarPath = avatarPath,
             backgroundPath = backgroundPath,
             galleryPathsJson = json.encodeToString(galleryPaths.take(MAX_GALLERY_IMAGES)),
             realName = cleanReal,
             gender = gender.trim().ifBlank { "Non-binary" },
-            personality = personality.trim().take(MAX_PERSONALITY_CHARS),
-            scenario = scenario.trim().take(MAX_SCENARIO_CHARS),
+            personality = personality.trim().take(MAX_PERSONALITY_STORAGE_CHARS),
+            scenario = scenario.trim().take(MAX_SCENARIO_STORAGE_CHARS),
             exampleDialoguesJson = json.encodeToString(
                 exampleDialogues.filter { it.user.isNotBlank() || it.character.isNotBlank() }
             ),
-            firstMessage = firstMessage.trim().take(MAX_FIRST_MESSAGE_CHARS),
+            firstMessage = firstMessage.trim().take(MAX_FIRST_MESSAGE_STORAGE_CHARS),
             alternateFirstMessagesJson = json.encodeToString(
-                alternateFirstMessages.map { it.trim().take(MAX_FIRST_MESSAGE_CHARS) }.filter { it.isNotBlank() }
+                alternateFirstMessages.map { it.trim().take(MAX_FIRST_MESSAGE_STORAGE_CHARS) }.filter { it.isNotBlank() }
             ),
             lorebookJson = json.encodeToString(
                 lorebook.filter { it.key.isNotBlank() && it.value.isNotBlank() }
             ),
             systemPrompt = systemPrompt.trim().ifBlank { DEFAULT_ROLEPLAY_SYSTEM_PROMPT },
-            createdAtMs = if (id == 0L) nowMs else nowMs,
+            description = description.trim().take(MAX_DESCRIPTION_CHARS),
+            postHistoryInstructions = postHistoryInstructions.trim().take(MAX_POST_HISTORY_CHARS),
+            extensionsJson = extensionsJson.ifBlank { "{}" },
+            createdAtMs = nowMs,
             updatedAtMs = nowMs
         )
     }
@@ -89,10 +95,16 @@ data class RoleplayCharacterDraft(
         const val MAX_NAME_CHARS = 100
         const val MAX_INTRO_CHARS = 80
         const val MAX_TAGS = 6
+        const val MAX_TAGS_STORAGE = 24
         const val MAX_CREATORS_NOTE_CHARS = 2000
         const val MAX_PERSONALITY_CHARS = 5000
+        const val MAX_PERSONALITY_STORAGE_CHARS = 32_768
         const val MAX_SCENARIO_CHARS = 2200
+        const val MAX_SCENARIO_STORAGE_CHARS = 16_384
         const val MAX_FIRST_MESSAGE_CHARS = 2200
+        const val MAX_FIRST_MESSAGE_STORAGE_CHARS = 16_384
+        const val MAX_DESCRIPTION_CHARS = 65_536
+        const val MAX_POST_HISTORY_CHARS = 16_384
         const val MAX_GALLERY_IMAGES = 10
         const val MAX_SEED_DESCRIPTION_CHARS = 2000
 
@@ -136,7 +148,10 @@ fun RoleplayCharacterEntity.toDraft(): RoleplayCharacterDraft {
         firstMessage = firstMessage,
         alternateFirstMessages = alternates,
         lorebook = lore,
-        systemPrompt = systemPrompt.ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT }
+        systemPrompt = systemPrompt.ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT },
+        description = description,
+        postHistoryInstructions = postHistoryInstructions,
+        extensionsJson = extensionsJson.ifBlank { "{}" }
     )
 }
 
@@ -240,6 +255,11 @@ object RoleplayPromptEngine {
 
         sb.append(replaceMacros(character.systemPrompt.ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT }, charName, resolvedUser))
 
+        if (character.description.isNotBlank()) {
+            sb.append("\n\n[Character Description of ").append(charName).append("]\n")
+            sb.append(replaceMacros(character.description, charName, resolvedUser))
+        }
+
         if (character.personality.isNotBlank()) {
             sb.append("\n\n[Personality of ").append(charName).append("]\n")
             sb.append(replaceMacros(character.personality, charName, resolvedUser))
@@ -272,6 +292,11 @@ object RoleplayPromptEngine {
             }
         }
 
+        if (character.postHistoryInstructions.isNotBlank()) {
+            sb.append("\n\n[Post-History Instructions]\n")
+            sb.append(replaceMacros(character.postHistoryInstructions, charName, resolvedUser))
+        }
+
         return sb.toString().trim()
     }
 }
@@ -280,8 +305,13 @@ object LorebookImporter {
 
     fun parseSillyTavernJson(rawJson: String): Result<List<LorebookEntry>> = runCatching {
         val root = CharacterJson.codec.parseToJsonElement(rawJson)
-        val extracted = mutableListOf<LorebookEntry>()
+        val cleaned = parseJsonElement(root)
+        require(cleaned.isNotEmpty()) { "No valid lorebook key/content entries found in JSON file." }
+        cleaned
+    }
 
+    fun parseJsonElement(root: JsonElement): List<LorebookEntry> {
+        val extracted = mutableListOf<LorebookEntry>()
         when (root) {
             is JsonArray -> extractFromArray(root, extracted)
             is JsonObject -> {
@@ -292,12 +322,9 @@ object LorebookImporter {
                     else -> extractEntryObject(root, extracted)
                 }
             }
-            else -> error("Unsupported lorebook JSON root format.")
+            else -> return emptyList()
         }
-
-        val cleaned = extracted.filter { it.key.isNotBlank() && it.value.isNotBlank() }
-        require(cleaned.isNotEmpty()) { "No valid lorebook key/content entries found in JSON file." }
-        cleaned
+        return extracted.filter { it.key.isNotBlank() && it.value.isNotBlank() }
     }
 
     private fun extractFromArray(arr: JsonArray, out: MutableList<LorebookEntry>) {
@@ -306,21 +333,22 @@ object LorebookImporter {
 
     private fun extractEntryObject(element: JsonElement, out: MutableList<LorebookEntry>) {
         val obj = element as? JsonObject ?: return
-        val enabled = obj["enabled"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-        val disable = obj["disable"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+        val enabled = (obj["enabled"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+        val disable = (obj["disable"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
         if (enabled == false || disable == true) return
 
         val keysElem = obj["key"] ?: obj["keys"] ?: obj["keywords"]
         val keyString = when (keysElem) {
-            is JsonArray -> keysElem.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+            is JsonArray -> keysElem.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim() }
                 .filter { it.isNotBlank() }
                 .joinToString(", ")
-            else -> keysElem?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            is kotlinx.serialization.json.JsonPrimitive -> keysElem.contentOrNull?.trim().orEmpty()
+            else -> ""
         }
 
-        val content = obj["content"]?.jsonPrimitive?.contentOrNull
-            ?: obj["value"]?.jsonPrimitive?.contentOrNull
-            ?: obj["description"]?.jsonPrimitive?.contentOrNull
+        val content = (obj["content"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+            ?: (obj["value"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+            ?: (obj["description"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
             ?: ""
 
         if (keyString.isNotBlank() && content.isNotBlank()) {

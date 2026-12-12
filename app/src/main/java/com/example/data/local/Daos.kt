@@ -86,6 +86,9 @@ interface CharacterDao {
     @Query("SELECT * FROM roleplay_characters ORDER BY updatedAtMs DESC, id DESC")
     fun observeAll(): Flow<List<RoleplayCharacterEntity>>
 
+    @Query("SELECT * FROM roleplay_characters")
+    suspend fun getAllOnce(): List<RoleplayCharacterEntity>
+
     @Query("SELECT * FROM roleplay_characters WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): RoleplayCharacterEntity?
 

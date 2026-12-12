@@ -72,6 +72,9 @@ data class RoleplayCharacterEntity(
     val alternateFirstMessagesJson: String = "[]",
     val lorebookJson: String = "[]",
     val systemPrompt: String,
+    val description: String = "",
+    val postHistoryInstructions: String = "",
+    val extensionsJson: String = "{}",
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )

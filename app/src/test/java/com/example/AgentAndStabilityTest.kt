@@ -1,0 +1,109 @@
+package com.example
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.agent.AgentActionParser
+import com.example.agent.AgentDecision
+import com.example.inference.LiteRtLmInferenceEngine
+import com.example.service.LocalInferenceService
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.nio.file.Files
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class AgentAndStabilityTest {
+
+    @Test
+    fun `agent parser handles markdown fences, aliases, final variants, and plain-text fallback`() {
+        val fencedTool = """
+            ```json
+            {"tool_name": "excel_create", "args": {"fileName": "budget.xlsx"}}
+            ```
+        """.trimIndent()
+        val d1 = AgentActionParser.parseAgentAction(fencedTool)
+        assertTrue(d1 is AgentDecision.ToolCall)
+        d1 as AgentDecision.ToolCall
+        assertEquals("excel_create", d1.tool)
+        assertEquals("budget.xlsx", d1.arguments["fileName"])
+
+        val multiJson = """Sure, running tool now: {"name": "device_memory", "parameters": {}} done."""
+        val d2 = AgentActionParser.parseAgentAction(multiJson)
+        assertTrue(d2 is AgentDecision.ToolCall)
+        assertEquals("device_memory", (d2 as AgentDecision.ToolCall).tool)
+
+        val toolAsFinal = """{"tool": "final", "summary": "Saved report.pdf"}"""
+        val d3 = AgentActionParser.parseAgentAction(toolAsFinal)
+        assertTrue(d3 is AgentDecision.FinalAnswer)
+        assertEquals("Saved report.pdf", (d3 as AgentDecision.FinalAnswer).text)
+
+        val proseFinal = "All requested calculations finished and saved to workspace/emi.xlsx."
+        assertTrue(AgentActionParser.parseAgentAction(proseFinal, allowPlainTextFinal = false) is AgentDecision.Malformed)
+        assertTrue(AgentActionParser.parseAgentAction(proseFinal, allowPlainTextFinal = true) is AgentDecision.FinalAnswer)
+    }
+
+    @Test
+    fun `agent server inference routes tools accurately and blocks gmail in offline mode`() {
+        val offlineServers = AgentActionParser.inferRequiredServers(
+            prompt = "Create an Excel EMI sheet, write a PDF summary, and send Gmail draft",
+            offlineMode = true
+        )
+        assertTrue("excel_mcp" in offlineServers)
+        assertTrue("pdf_mcp" in offlineServers)
+        assertFalse("gmail_mcp" in offlineServers)
+
+        val onlineServers = AgentActionParser.inferRequiredServers(
+            prompt = "Check my inbox and draft a reply",
+            offlineMode = false
+        )
+        assertTrue("gmail_mcp" in onlineServers)
+    }
+
+    @Test
+    fun `model file validation rejects missing, lfs pointer, and html files cleanly`() {
+        val dir = Files.createTempDirectory("litert_validate_test").toFile()
+        try {
+            val missing = File(dir, "missing.litertlm")
+            assertNotNull(LiteRtLmInferenceEngine.validateModelFileOnDisk(missing))
+
+            val lfsPointer = File(dir, "lfs.litertlm").apply {
+                writeText("version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 100\n")
+            }
+            val lfsErr = LiteRtLmInferenceEngine.validateModelFileOnDisk(lfsPointer)
+            assertNotNull(lfsErr)
+            assertTrue(lfsErr!!.contains("pointer", ignoreCase = true) || lfsErr.contains("incomplete", ignoreCase = true))
+
+            val htmlPage = File(dir, "gated.litertlm").apply {
+                writeText("<!DOCTYPE html><html><body>401 Unauthorized</body></html>")
+            }
+            val htmlErr = LiteRtLmInferenceEngine.validateModelFileOnDisk(htmlPage)
+            assertNotNull(htmlErr)
+
+            val validModel = File(dir, "valid.litertlm").apply {
+                outputStream().use { out ->
+                    val chunk = ByteArray(64 * 1024) { 0x5A }
+                    repeat(18) { out.write(chunk) } // > 1 MB
+                }
+            }
+            assertNull(LiteRtLmInferenceEngine.validateModelFileOnDisk(validModel))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `local inference service rapid start and stop does not crash on Android 16`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        LocalInferenceService.start(context, "LocalMind AI", "Loading test")
+        LocalInferenceService.updateProgress(context, "LocalMind AI", "Step 1")
+        LocalInferenceService.stop(context)
+    }
+}

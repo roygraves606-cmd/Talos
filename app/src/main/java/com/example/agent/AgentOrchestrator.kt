@@ -3,12 +3,14 @@ package com.example.agent
 import android.content.Context
 import com.example.data.local.AgentTaskDao
 import com.example.data.local.AgentTaskEntity
+import com.example.data.local.DownloadedModelDao
 import com.example.data.local.PreferencesRepository
 import com.example.hardware.CompatibilityTier
 import com.example.hardware.DeviceHardwareDetector
 import com.example.hardware.ModelCompatibilityManager
 import com.example.hardware.ModelSpecForCompatibility
 import com.example.hardware.RuntimeFormatSupport
+import com.example.inference.InferenceSamplerSettings
 import com.example.inference.LiteRtLmInferenceEngine
 import com.example.mcp.LocalMcpServerManager
 import com.example.mcp.McpToolDescriptor
@@ -28,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -66,9 +69,196 @@ data class AgentUiState(
     val steps: List<AgentExecutionStep> = emptyList(),
     val logs: List<String> = emptyList(),
     val pendingApproval: PendingToolApproval? = null,
+    val createdFiles: List<String> = emptyList(),
     val finalOutput: String? = null,
     val errorMessage: String? = null
 )
+
+internal sealed interface AgentDecision {
+    data class ToolCall(val tool: String, val arguments: Map<String, String>) : AgentDecision
+    data class FinalAnswer(val text: String) : AgentDecision
+    data object Malformed : AgentDecision
+}
+
+internal object AgentActionParser {
+
+    fun inferRequiredServers(prompt: String, offlineMode: Boolean): Set<String> {
+        val lower = prompt.lowercase()
+        val set = mutableSetOf("filesystem_mcp", "device_mcp")
+        if (containsAny(lower, "excel", "xlsx", "csv", "emi", "sheet", "spreadsheet", "table", "budget", "loan", "schedule")) {
+            set += "excel_mcp"
+        }
+        if (containsAny(lower, "pdf", "report", "invoice", "merge", "summary")) {
+            set += "pdf_mcp"
+        }
+        if (containsAny(lower, "word", "docx", "letter", "document", "memo", "notes", "write")) {
+            set += "word_mcp"
+        }
+        if (containsAny(lower, "powerpoint", "pptx", "slide", "presentation", "deck")) {
+            set += "powerpoint_mcp"
+        }
+        if (containsAny(lower, "python", "code", "script", "calculate", "compute", "compound", "interest", "math", "formula", "analyze")) {
+            set += "code_mcp"
+        }
+        if (containsAny(lower, "search", "find", "model", "workspace", "lookup", "list")) {
+            set += "search_mcp"
+        }
+        if (!offlineMode && containsAny(lower, "email", "gmail", "draft", "mail", "send", "inbox", "reply")) {
+            set += "gmail_mcp"
+        }
+        return set
+    }
+
+    private fun containsAny(text: String, vararg terms: String): Boolean =
+        terms.any { text.contains(it) }
+
+    fun buildAgentSystemPrompt(tools: List<McpToolDescriptor>): String = buildString {
+        appendLine("You are LocalMind AI, an offline autonomous Android workstation agent.")
+        appendLine("Complete the user request using the registered local MCP tools below.")
+        appendLine()
+        appendLine("Registered Tools:")
+        tools.forEach { t ->
+            val params = t.parameters.joinToString(", ") { "${it.name}:${it.type}" }
+            val shortDesc = t.description.replace('\n', ' ').trim().take(90)
+            appendLine("- ${t.name}($params) - $shortDesc")
+        }
+        appendLine()
+        appendLine("Output Rules:")
+        appendLine("1. Reply with ONE raw JSON object only. Never use markdown code fences or extra text.")
+        appendLine("2. Call a tool: {\"tool\":\"tool_name\",\"arguments\":{\"param\":\"value\"}}")
+        appendLine("   Example:     {\"tool\":\"device_memory\",\"arguments\":{}}")
+        appendLine("3. Finish task: {\"final\":\"concise summary of verified results and created file paths\"}")
+        appendLine("4. Never repeat the same tool and arguments twice in a row. Never invent tool outputs.")
+        appendLine("5. Use gmail_create_draft before gmail_send_email unless explicitly asked to send immediately.")
+    }
+
+    fun parseAgentAction(raw: String, allowPlainTextFinal: Boolean = false): AgentDecision {
+        val cleaned = stripMarkdownFences(raw)
+        val candidates = extractBalancedJsonObjects(cleaned)
+
+        for (candidate in candidates) {
+            val obj = runCatching { JSONObject(candidate) }.getOrNull() ?: continue
+
+            val finalText = extractFinalString(obj)
+            if (finalText != null) {
+                return AgentDecision.FinalAnswer(finalText)
+            }
+
+            val rawTool = (obj.optString("tool").takeIf { it.isNotBlank() }
+                ?: obj.optString("tool_name").takeIf { it.isNotBlank() }
+                ?: obj.optString("name").takeIf { it.isNotBlank() }
+                ?: obj.optString("action").takeIf { it.isNotBlank() })
+                ?.trim()
+
+            if (!rawTool.isNullOrBlank()) {
+                if (rawTool.equals("final", ignoreCase = true) || rawTool.equals("finish", ignoreCase = true)) {
+                    val nestedArgs = obj.optJSONObject("arguments") ?: obj.optJSONObject("args")
+                    val text = nestedArgs?.let(::extractFinalString)
+                        ?: obj.optString("text").takeIf { it.isNotBlank() }
+                        ?: obj.optString("summary").takeIf { it.isNotBlank() }
+                        ?: cleaned
+                    return AgentDecision.FinalAnswer(text)
+                }
+
+                val argsObj = obj.optJSONObject("arguments")
+                    ?: obj.optJSONObject("args")
+                    ?: obj.optJSONObject("parameters")
+                    ?: obj.optJSONObject("input")
+                val argsMap = mutableMapOf<String, String>()
+                if (argsObj != null) {
+                    for (k in argsObj.keys()) {
+                        val v = argsObj.opt(k)
+                        if (v != null && v != JSONObject.NULL) {
+                            argsMap[k] = valueToString(v)
+                        }
+                    }
+                } else {
+                    val reserved = setOf("tool", "tool_name", "name", "action", "thought", "reasoning")
+                    for (k in obj.keys()) {
+                        if (k.lowercase() !in reserved) {
+                            val v = obj.opt(k)
+                            if (v != null && v != JSONObject.NULL) {
+                                argsMap[k] = valueToString(v)
+                            }
+                        }
+                    }
+                }
+                return AgentDecision.ToolCall(rawTool, argsMap)
+            }
+        }
+
+        if (allowPlainTextFinal && cleaned.length >= 20 && !cleaned.startsWith("{")) {
+            return AgentDecision.FinalAnswer(cleaned)
+        }
+        return AgentDecision.Malformed
+    }
+
+    private fun extractFinalString(obj: JSONObject): String? {
+        val keys = listOf("final", "final_answer", "answer", "response", "summary")
+        for (k in keys) {
+            if (obj.has(k) && !obj.isNull(k)) {
+                val value = obj.opt(k)?.let(::valueToString)?.trim().orEmpty()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return null
+    }
+
+    private fun valueToString(v: Any): String {
+        return when (v) {
+            is String -> v
+            is JSONObject -> v.toString()
+            is JSONArray -> v.toString()
+            else -> v.toString()
+        }
+    }
+
+    private fun stripMarkdownFences(raw: String): String {
+        val trimmed = raw.trim()
+        if (!trimmed.contains("```")) return trimmed
+        return trimmed
+            .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*```$"), "")
+            .trim()
+    }
+
+    internal fun extractBalancedJsonObjects(text: String): List<String> {
+        val results = mutableListOf<String>()
+        var depth = 0
+        var start = -1
+        var inString = false
+        var escaped = false
+
+        for (i in text.indices) {
+            val ch = text[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                if (ch == '{') {
+                    if (depth == 0) start = i
+                    depth++
+                } else if (ch == '}' && depth > 0) {
+                    depth--
+                    if (depth == 0 && start >= 0) {
+                        results.add(text.substring(start, i + 1))
+                        start = -1
+                    }
+                }
+            }
+        }
+        return results
+    }
+}
 
 class AgentOrchestrator(
     private val context: Context,
@@ -78,7 +268,9 @@ class AgentOrchestrator(
     private val mcpManager: LocalMcpServerManager,
     private val prefsRepo: PreferencesRepository,
     private val agentTaskDao: AgentTaskDao,
-    private val modelsDir: File
+    private val downloadedModelDao: DownloadedModelDao,
+    private val modelsDir: File,
+    private val workspaceDir: File
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val json = Json { ignoreUnknownKeys = true }
@@ -105,13 +297,23 @@ class AgentOrchestrator(
         )
 
         activeJob = scope.launch {
-            LocalInferenceService.start(context, "LocalMind Agent", "Running pre-flight checks...")
+            var serviceStarted = false
             try {
-                runAgentLoop(taskId, trimmed)
+                serviceStarted = runAgentLoop(taskId, trimmed)
             } finally {
-                LocalInferenceService.stop(context)
+                if (serviceStarted) {
+                    LocalInferenceService.stop(context)
+                }
             }
         }
+    }
+
+    fun clearTaskResult() {
+        val status = _state.value.status
+        if (status == AgentRunStatus.RUNNING || status == AgentRunStatus.PREFLIGHT || status == AgentRunStatus.AWAITING_APPROVAL) {
+            cancelCurrentTask()
+        }
+        _state.value = AgentUiState()
     }
 
     fun resolveApproval(approved: Boolean) {
@@ -122,6 +324,7 @@ class AgentOrchestrator(
         approvalDeferred?.complete(false)
         inferenceEngine.stopGeneration()
         activeJob?.cancel()
+        LocalInferenceService.stop(context)
         _state.update {
             it.copy(
                 status = AgentRunStatus.CANCELLED,
@@ -133,24 +336,80 @@ class AgentOrchestrator(
         persistCurrentTask()
     }
 
-    private suspend fun runAgentLoop(taskId: String, userPrompt: String) {
-        // 1-4. Pre-flight: Device hardware, physical RAM, storage, active model compatibility
-        addStep(1, "Hardware & Memory Pre-flight", status = "running")
-        val hw = hardwareDetector.collectSnapshot(modelsDir)
-        addLog("Hardware: ${hw.deviceName} | Free RAM: ${ModelCompatibilityManager.formatBytes(hw.availablePhysicalRamBytes)} | Free Storage: ${ModelCompatibilityManager.formatBytes(hw.freeStorageBytes)}")
+    /**
+     * Returns true if [LocalInferenceService.start] was invoked so caller cleans it up safely.
+     */
+    private suspend fun runAgentLoop(taskId: String, userPrompt: String): Boolean {
+        val filesBefore = snapshotWorkspaceFiles()
 
-        val activeModel = inferenceEngine.state.value.activeModel
+        // 1. Hardware, physical RAM & auto-load model if none is loaded
+        addStep(1, "Hardware & Model Pre-flight", status = "running")
+        val hw = hardwareDetector.collectSnapshot(modelsDir)
+        val prefs = prefsRepo.preferencesFlow.first()
+        addLog("Hardware: ${hw.deviceName} | Free RAM: ${ModelCompatibilityManager.formatBytes(hw.availablePhysicalRamBytes)}")
+
+        var activeModel = inferenceEngine.state.value.activeModel
         if (activeModel == null || !inferenceEngine.state.value.isReady) {
-            val msg = "No local LiteRT-LM model is currently loaded. Go to Models, download and load a compatible .litertlm model, then run Agent Mode."
-            updateLastStep("error", output = msg)
-            _state.update {
-                it.copy(status = AgentRunStatus.FAILED, errorMessage = msg, logs = it.logs + msg)
+            val downloaded = downloadedModelDao.getAllOnce()
+            val preferred = prefs.activeModelRepoId?.let { id -> downloaded.firstOrNull { it.repoId == id } }
+            val candidate = preferred
+                ?: downloaded.firstOrNull { m ->
+                    val r = compatibilityManager.evaluate(
+                        ModelSpecForCompatibility(
+                            modelId = m.repoId,
+                            displayName = m.displayName,
+                            architecture = m.architecture,
+                            parameterBillions = m.parameterBillions,
+                            quantization = m.quantization,
+                            weightSizeBytes = m.fileSizeBytes,
+                            contextLength = prefs.defaultContextLength,
+                            runtimeFormat = RuntimeFormatSupport.LITERT_LM,
+                            primaryArtifactName = m.fileName,
+                            requiresConversion = false,
+                            supportsGpuBackend = m.supportsGpu
+                        ),
+                        hw,
+                        targetContextLength = prefs.defaultContextLength,
+                        alreadyDownloaded = true
+                    )
+                    r.tier != CompatibilityTier.RED
+                }
+                ?: downloaded.firstOrNull()
+
+            if (candidate == null) {
+                val msg = "No local .litertlm model downloaded yet. Download a model in Models first."
+                updateLastStep("error", output = msg)
+                _state.update {
+                    it.copy(status = AgentRunStatus.FAILED, errorMessage = msg, logs = it.logs + msg)
+                }
+                persistCurrentTask()
+                return false
             }
-            persistCurrentTask()
-            return
+
+            addLog("Auto-loading local model ${candidate.displayName} on fast CPU...")
+            updateLastStep("running", output = "Loading ${candidate.displayName}...")
+            val loadRes = inferenceEngine.loadModel(
+                model = candidate,
+                settings = InferenceSamplerSettings(
+                    temperature = prefs.defaultTemperature,
+                    topP = prefs.defaultTopP,
+                    topK = prefs.defaultTopK,
+                    contextLength = prefs.defaultContextLength
+                ),
+                preferredBackend = null
+            )
+            if (loadRes.isFailure) {
+                val err = loadRes.exceptionOrNull()?.message ?: "Failed to load ${candidate.displayName}."
+                updateLastStep("error", output = err)
+                _state.update { it.copy(status = AgentRunStatus.FAILED, errorMessage = err, logs = it.logs + err) }
+                persistCurrentTask()
+                return false
+            }
+            downloadedModelDao.markLoaded(candidate.repoId, System.currentTimeMillis())
+            prefsRepo.setActiveModelRepoId(candidate.repoId)
+            activeModel = candidate
         }
 
-        val prefs = prefsRepo.preferencesFlow.first()
         val compat = compatibilityManager.evaluate(
             model = ModelSpecForCompatibility(
                 modelId = activeModel.repoId,
@@ -174,37 +433,56 @@ class AgentOrchestrator(
             updateLastStep("error", output = msg)
             _state.update { it.copy(status = AgentRunStatus.FAILED, errorMessage = msg) }
             persistCurrentTask()
-            return
+            return false
         }
-        updateLastStep("done", output = "RAM OK (${ModelCompatibilityManager.formatBytes(hw.availablePhysicalRamBytes)}), Model: ${activeModel.displayName}")
+        updateLastStep("done", output = "RAM OK (${ModelCompatibilityManager.formatBytes(hw.availablePhysicalRamBytes)}) · ${activeModel.displayName}")
 
-        // 5-7. Start ONLY required local MCP servers, verify health, register tools
-        val requiredServers = inferRequiredServers(userPrompt, prefs.offlineMode)
-        addStep(2, "Start Required Local MCP Servers", status = "running", input = requiredServers.joinToString())
+        // Start foreground service ONLY after model & hardware pre-flight succeed
+        LocalInferenceService.start(context, "LocalMind Agent", "Starting local MCP tools...")
+
+        // 2. Start required local MCP servers
+        val requiredServers = AgentActionParser.inferRequiredServers(userPrompt, prefs.offlineMode)
+        addStep(2, "Start Local MCP Tools", status = "running", input = requiredServers.joinToString())
         val serverStartRes = mcpManager.startRequiredServers(requiredServers)
         if (serverStartRes.isFailure) {
             val err = serverStartRes.exceptionOrNull()?.message ?: "Failed to start local MCP servers."
             updateLastStep("error", output = err)
             _state.update { it.copy(status = AgentRunStatus.FAILED, errorMessage = err, logs = it.logs + err) }
             persistCurrentTask()
-            return
+            return true
         }
         val registeredTools = serverStartRes.getOrThrow()
-        updateLastStep("done", output = "Healthy on 127.0.0.1: ${requiredServers.joinToString()} (${registeredTools.size} tools)")
+        updateLastStep("done", output = "Ready: ${requiredServers.size} MCP servers (${registeredTools.size} tools)")
         addLog("Registered ${registeredTools.size} local MCP tools.")
 
-        // 8. Autonomous Tool-Calling Loop
+        // 3. Autonomous Tool-Calling Loop with bounded history & loop detection
         _state.update { it.copy(status = AgentRunStatus.RUNNING) }
         val maxIterations = prefs.maxAgentIterations.coerceIn(2, 20)
-        val systemPrompt = buildAgentSystemPrompt(registeredTools)
-        val transcript = StringBuilder("User Request: $userPrompt\n")
+        val systemPrompt = AgentActionParser.buildAgentSystemPrompt(registeredTools)
+        val recentTurns = mutableListOf<String>()
+        val successfulToolResults = mutableListOf<String>()
+        var lastCallSignature: String? = null
+        var repeatCount = 0
+        var malformedCount = 0
 
         var stepNum = 3
         for (iter in 1..maxIterations) {
-            LocalInferenceService.start(context, "LocalMind Agent", "Step $iter/$maxIterations reasoning...")
-            addStep(stepNum, "Local LLM Planning (Iteration $iter)", status = "running")
+            LocalInferenceService.updateProgress(context, "LocalMind Agent", "Step $iter/$maxIterations reasoning...")
+            addStep(stepNum, "Planning Step $iter", status = "running")
+
+            val promptText = buildString {
+                appendLine("User Request: $userPrompt")
+                if (recentTurns.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Recent Execution History:")
+                    recentTurns.takeLast(5).forEach { appendLine(it) }
+                }
+                appendLine()
+                append("Respond with ONE raw JSON object: {\"tool\":\"<name>\",\"arguments\":{...}} or {\"final\":\"<summary>\"}.")
+            }
+
             val llmRes = inferenceEngine.generateBlockingForAgent(
-                prompt = transcript.toString() + "\nRespond with ONLY one valid JSON object: either {\"tool\":\"<name>\",\"arguments\":{...}} or {\"final\":\"<summary>\"}.",
+                prompt = promptText,
                 systemInstruction = systemPrompt,
                 temperature = 0.2,
                 topP = prefs.defaultTopP,
@@ -216,45 +494,94 @@ class AgentOrchestrator(
                 updateLastStep("error", output = err)
                 _state.update { it.copy(status = AgentRunStatus.FAILED, errorMessage = err, logs = it.logs + err) }
                 persistCurrentTask()
-                return
+                return true
             }
 
             val rawReply = llmRes.getOrThrow().trim()
             addLog("LLM output (iter $iter): ${rawReply.take(300)}")
 
-            val parsed = parseAgentAction(rawReply)
+            val parsed = AgentActionParser.parseAgentAction(
+                raw = rawReply,
+                allowPlainTextFinal = successfulToolResults.isNotEmpty()
+            )
             if (parsed is AgentDecision.FinalAnswer) {
-                updateLastStep("done", output = "Final answer synthesized.")
+                updateLastStep("done", output = "Completed.")
+                val created = diffCreatedFiles(filesBefore)
                 _state.update {
                     it.copy(
                         status = AgentRunStatus.COMPLETED,
                         activeTool = null,
+                        createdFiles = created,
                         finalOutput = parsed.text
                     )
                 }
                 persistCurrentTask()
-                return
+                return true
             }
 
             if (parsed is AgentDecision.Malformed) {
-                // Retry once with explicit schema correction hint
-                updateLastStep("error", output = "Malformed tool call; requesting JSON retry.")
-                transcript.append("\nSystem: Previous response was not valid tool JSON. Emit ONLY {\"tool\":\"...\",\"arguments\":{...}} or {\"final\":\"...\"}.\n")
+                malformedCount++
+                updateLastStep("error", output = "Model did not emit valid tool JSON (attempt $malformedCount).")
+                recentTurns += "System: Invalid format. Output ONLY raw JSON like {\"tool\":\"device_memory\",\"arguments\":{}} or {\"final\":\"...\"}."
                 stepNum++
+                if (malformedCount >= 3) {
+                    if (successfulToolResults.isNotEmpty()) {
+                        val created = diffCreatedFiles(filesBefore)
+                        val fallback = successfulToolResults.takeLast(4).joinToString("\n\n")
+                        _state.update {
+                            it.copy(
+                                status = AgentRunStatus.COMPLETED,
+                                activeTool = null,
+                                createdFiles = created,
+                                finalOutput = fallback
+                            )
+                        }
+                    } else {
+                        val err = "Local model could not format a valid MCP tool call. Try rephrasing or switching to an instruction-tuned model."
+                        _state.update { it.copy(status = AgentRunStatus.FAILED, activeTool = null, errorMessage = err) }
+                    }
+                    persistCurrentTask()
+                    return true
+                }
                 continue
             }
 
+            malformedCount = 0
             val call = parsed as AgentDecision.ToolCall
+            val signature = "${call.tool}::${call.arguments.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }}"
+            if (signature == lastCallSignature) {
+                repeatCount++
+                if (repeatCount >= 2 && successfulToolResults.isNotEmpty()) {
+                    updateLastStep("done", output = "Stopped repeated call loop; returning verified results.")
+                    val created = diffCreatedFiles(filesBefore)
+                    _state.update {
+                        it.copy(
+                            status = AgentRunStatus.COMPLETED,
+                            activeTool = null,
+                            createdFiles = created,
+                            finalOutput = successfulToolResults.takeLast(4).joinToString("\n\n")
+                        )
+                    }
+                    persistCurrentTask()
+                    return true
+                }
+                updateLastStep("error", toolName = call.tool, output = "Skipped duplicate call ${call.tool}.")
+                recentTurns += "System: You already executed ${call.tool} with those exact arguments. Choose a DIFFERENT tool or finish with {\"final\":\"...\"}."
+                stepNum++
+                continue
+            }
+            lastCallSignature = signature
+            repeatCount = 0
+
             updateLastStep("done", toolName = call.tool, input = call.arguments.toString(), output = "Selected ${call.tool}")
             stepNum++
 
             _state.update { it.copy(activeTool = call.tool) }
-            LocalInferenceService.start(context, "LocalMind Agent", "Executing ${call.tool}...")
+            LocalInferenceService.updateProgress(context, "LocalMind Agent", "Executing ${call.tool}...")
             addStep(stepNum, "MCP Tool: ${call.tool}", toolName = call.tool, input = call.arguments.toString(), status = "running")
 
             var result = mcpManager.callToolViaLoopbackMcp(call.tool, call.arguments, confirmed = false)
 
-            // Handle explicit user confirmation (delete, Python run, Gmail send)
             if (result.requiresConfirmationPrompt != null) {
                 val deferred = CompletableDeferred<Boolean>()
                 approvalDeferred = deferred
@@ -280,104 +607,61 @@ class AgentOrchestrator(
                 }
             }
 
-            // Retry once on transient failure
             if (result.isError && result.output.contains("timeout", ignoreCase = true)) {
                 addLog("Retrying ${call.tool} after transient error...")
                 result = mcpManager.callToolViaLoopbackMcp(call.tool, call.arguments, confirmed = false)
             }
 
+            val clippedOutput = result.output.take(1000)
             updateLastStep(if (result.isError) "error" else "done", output = result.output)
             addLog("Tool ${call.tool} -> ${result.output.take(260)}")
-            transcript.append("\nTool Called: ${call.tool}(${call.arguments})\nTool Result (success=${result.success}): ${result.output}\n")
+            if (result.success && result.output.isNotBlank()) {
+                successfulToolResults += "${call.tool}: $clippedOutput"
+            }
+            recentTurns += "Tool ${call.tool}(${call.arguments}) -> success=${result.success}: $clippedOutput"
             stepNum++
             persistCurrentTask()
         }
 
-        val limitMsg = "Reached maximum iteration limit ($maxIterations). Review intermediate tool outputs in execution log."
+        val created = diffCreatedFiles(filesBefore)
+        val summary = if (successfulToolResults.isNotEmpty()) {
+            "Completed within $maxIterations steps:\n\n" + successfulToolResults.takeLast(4).joinToString("\n\n")
+        } else {
+            "Reached maximum iteration limit ($maxIterations). Review execution steps for details."
+        }
         _state.update {
             it.copy(
                 status = AgentRunStatus.COMPLETED,
                 activeTool = null,
-                finalOutput = limitMsg
+                createdFiles = created,
+                finalOutput = summary
             )
         }
         persistCurrentTask()
+        return true
     }
 
-    private fun inferRequiredServers(prompt: String, offlineMode: Boolean): Set<String> {
-        val lower = prompt.lowercase()
-        val set = mutableSetOf("filesystem_mcp", "device_mcp")
-        if (lower.contains("excel") || lower.contains("xlsx") || lower.contains("csv") || lower.contains("emi") || lower.contains("sheet")) {
-            set += "excel_mcp"
-        }
-        if (lower.contains("pdf") || lower.contains("report") || lower.contains("invoice") || lower.contains("merge")) {
-            set += "pdf_mcp"
-        }
-        if (lower.contains("word") || lower.contains("docx") || lower.contains("letter")) {
-            set += "word_mcp"
-        }
-        if (lower.contains("powerpoint") || lower.contains("pptx") || lower.contains("slide") || lower.contains("presentation")) {
-            set += "powerpoint_mcp"
-        }
-        if (lower.contains("python") || lower.contains("code") || lower.contains("script") || lower.contains("calculate")) {
-            set += "code_mcp"
-        }
-        if (lower.contains("search") || lower.contains("find") || lower.contains("model")) {
-            set += "search_mcp"
-        }
-        if (!offlineMode && (lower.contains("email") || lower.contains("gmail") || lower.contains("draft") || lower.contains("mail"))) {
-            set += "gmail_mcp"
-        }
-        return set
-    }
-
-    private fun buildAgentSystemPrompt(tools: List<McpToolDescriptor>): String = buildString {
-        appendLine("You are an autonomous local Android workstation agent.")
-        appendLine("You MUST execute tasks step-by-step using ONLY the registered local MCP tools below.")
-        appendLine("Available Tools:")
-        tools.forEach { t ->
-            val params = t.parameters.joinToString(", ") { "${it.name}:${it.type}" }
-            appendLine("- ${t.name}($params): ${t.description}")
-        }
-        appendLine()
-        appendLine("Rules:")
-        appendLine("1. Never fabricate numeric calculations or file contents; use excel/pdf/code tools.")
-        appendLine("2. For emails, always use gmail_create_draft first; never call gmail_send_email unless explicitly asked to send after preview.")
-        appendLine("3. Respond ONLY with a single JSON object:")
-        appendLine("   Tool call: {\"tool\":\"tool_name\",\"arguments\":{\"param\":\"value\"}}")
-        appendLine("   Finish:    {\"final\":\"concise summary of verified results and created file paths\"}")
-    }
-
-    private sealed interface AgentDecision {
-        data class ToolCall(val tool: String, val arguments: Map<String, String>) : AgentDecision
-        data class FinalAnswer(val text: String) : AgentDecision
-        data object Malformed : AgentDecision
-    }
-
-    private fun parseAgentAction(raw: String): AgentDecision {
-        val jsonStart = raw.indexOf('{')
-        val jsonEnd = raw.lastIndexOf('}')
-        if (jsonStart < 0 || jsonEnd <= jsonStart) {
-            return if (raw.length > 15) AgentDecision.FinalAnswer(raw) else AgentDecision.Malformed
-        }
-        return try {
-            val obj = JSONObject(raw.substring(jsonStart, jsonEnd + 1))
-            if (obj.has("final")) {
-                return AgentDecision.FinalAnswer(obj.getString("final"))
+    private fun snapshotWorkspaceFiles(): Map<String, Long> {
+        if (!workspaceDir.exists()) return emptyMap()
+        return workspaceDir.walkTopDown()
+            .filter { it.isFile }
+            .associate {
+                val rel = it.relativeTo(workspaceDir).path
+                rel to it.lastModified()
             }
-            if (obj.has("tool")) {
-                val tool = obj.getString("tool")
-                val argsObj = obj.optJSONObject("arguments") ?: JSONObject()
-                val map = mutableMapOf<String, String>()
-                for (k in argsObj.keys()) {
-                    map[k] = argsObj.get(k).toString()
-                }
-                return AgentDecision.ToolCall(tool, map)
+    }
+
+    private fun diffCreatedFiles(before: Map<String, Long>): List<String> {
+        if (!workspaceDir.exists()) return emptyList()
+        return workspaceDir.walkTopDown()
+            .filter { it.isFile }
+            .mapNotNull { f ->
+                val rel = f.relativeTo(workspaceDir).path
+                val prev = before[rel]
+                if (prev == null || f.lastModified() > prev) rel else null
             }
-            AgentDecision.Malformed
-        } catch (_: Exception) {
-            AgentDecision.Malformed
-        }
+            .sorted()
+            .toList()
     }
 
     private fun addStep(

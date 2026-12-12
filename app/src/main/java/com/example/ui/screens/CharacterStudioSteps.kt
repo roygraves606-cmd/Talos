@@ -737,14 +737,28 @@ private fun BuildCharacterStep(
             }
         }
 
-        // Personality* (0/5000)
+        // Description (0/65536)
+        item {
+            CharacterCountTextField(
+                value = draft.description,
+                onValueChange = { v -> onUpdateDraft { it.copy(description = v.take(RoleplayCharacterDraft.MAX_DESCRIPTION_CHARS)) } },
+                label = "Description",
+                helper = "Detailed backstory, appearance, and character definition (SillyTavern description).",
+                maxChars = RoleplayCharacterDraft.MAX_DESCRIPTION_CHARS,
+                minLines = 3,
+                maxLines = 9,
+                testTag = "char_description_input"
+            )
+        }
+
+        // Personality* (0/32768)
         item {
             CharacterCountTextField(
                 value = draft.personality,
-                onValueChange = { v -> onUpdateDraft { it.copy(personality = v.take(RoleplayCharacterDraft.MAX_PERSONALITY_CHARS)) } },
+                onValueChange = { v -> onUpdateDraft { it.copy(personality = v.take(RoleplayCharacterDraft.MAX_PERSONALITY_STORAGE_CHARS)) } },
                 label = "Personality*",
                 helper = "Describe the character's persona here.",
-                maxChars = RoleplayCharacterDraft.MAX_PERSONALITY_CHARS,
+                maxChars = RoleplayCharacterDraft.MAX_PERSONALITY_STORAGE_CHARS,
                 minLines = 4,
                 maxLines = 9,
                 testTag = "char_personality_input"
@@ -1166,6 +1180,42 @@ private fun LlmSettingsStep(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("char_system_prompt_input")
+                    )
+                }
+            }
+        }
+
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Post-History Instructions",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Optional instructions injected after recent chat history (imported from SillyTavern cards if present).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = draft.postHistoryInstructions,
+                        onValueChange = { v ->
+                            onUpdateDraft {
+                                it.copy(postHistoryInstructions = v.take(RoleplayCharacterDraft.MAX_POST_HISTORY_CHARS))
+                            }
+                        },
+                        minLines = 3,
+                        maxLines = 7,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("char_post_history_input")
                     )
                 }
             }

@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         McpServerConfigEntity::class,
         McpServerLogEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class LocalMindDatabase : RoomDatabase() {
@@ -66,6 +66,14 @@ abstract class LocalMindDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `roleplay_characters` ADD COLUMN `description` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `roleplay_characters` ADD COLUMN `postHistoryInstructions` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `roleplay_characters` ADD COLUMN `extensionsJson` TEXT NOT NULL DEFAULT '{}'")
+            }
+        }
+
         fun getInstance(context: Context): LocalMindDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -73,7 +81,7 @@ abstract class LocalMindDatabase : RoomDatabase() {
                     LocalMindDatabase::class.java,
                     "localmind_workstation.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

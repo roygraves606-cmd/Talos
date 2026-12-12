@@ -125,6 +125,26 @@ fun ModelsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Runtime load error / crash-recovery notice
+        if (!inferenceState.lastError.isNullOrBlank() || !inferenceState.memoryPressureWarning.isNullOrBlank()) {
+            item {
+                val msg = inferenceState.lastError ?: inferenceState.memoryPressureWarning.orEmpty()
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        }
+
         // Installed / Downloaded Models
         item {
             SectionHeader("On-Device Models (${downloadedModels.size})")
@@ -289,7 +309,7 @@ fun ModelsScreen(
                             }
                         } else {
                             Button(
-                                onClick = { onLoadModel(model, null) },
+                                onClick = { onLoadModel(model, InferenceBackendCapability.CPU) },
                                 enabled = !inferenceState.isLoading && compat.canRunOnDevice,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
@@ -304,15 +324,17 @@ fun ModelsScreen(
                                     )
                                     Spacer(Modifier.width(8.dp))
                                 }
-                                Text(if (isLoadingThis) "Loading…" else "Load Model")
+                                Text(if (isLoadingThis) "Loading…" else "Load")
                             }
-                            OutlinedButton(
-                                onClick = { onLoadModel(model, InferenceBackendCapability.CPU) },
-                                enabled = !inferenceState.isLoading && compat.canRunOnDevice,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                            ) {
-                                Text("CPU")
+                            if (model.supportsGpu) {
+                                OutlinedButton(
+                                    onClick = { onLoadModel(model, InferenceBackendCapability.GPU) },
+                                    enabled = !inferenceState.isLoading && compat.canRunOnDevice,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                                ) {
+                                    Text("GPU")
+                                }
                             }
                         }
                         IconButton(onClick = { pendingDeleteModel = model }) {

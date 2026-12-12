@@ -520,7 +520,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onPickMedia = viewModel::pickCharacterMedia,
                                 onPickGalleryMedia = viewModel::pickCharacterGalleryMedia,
                                 onRemoveGalleryImage = viewModel::removeCharacterGalleryImage,
-                                onImportLorebook = viewModel::importCharacterLorebook
+                                onImportLorebook = viewModel::importCharacterLorebook,
+                                onImportCharacterPng = viewModel::importCharacterCardPng,
+                                onConfirmImportCharacterPng = viewModel::confirmImportCharacterCard,
+                                onDismissImportCharacterPng = viewModel::dismissCharacterCardImport
                             )
                         }
                         composable<ModelsRoute> {
@@ -548,10 +551,14 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                             AgentModeScreen(
                                 agentState = agentState,
                                 recentTasks = recentTasks,
-                                isModelReady = inferenceState.isReady,
+                                downloadedModels = downloadedModels,
+                                inferenceState = inferenceState,
+                                onLoadModel = viewModel::loadModel,
                                 onStartAgent = viewModel::startAgent,
                                 onApproveAction = viewModel::approveAgentAction,
                                 onCancelAgent = viewModel::cancelAgent,
+                                onClearAgent = viewModel::clearAgentOutput,
+                                onOpenFiles = { navigateTo(FilesRoute) },
                                 onGoToModels = { navigateTo(ModelsRoute) }
                             )
                         }

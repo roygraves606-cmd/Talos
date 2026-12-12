@@ -55,7 +55,7 @@ class ModelDownloadWorker(
         targetFile.parentFile?.mkdirs()
 
         ensureChannel()
-        setForeground(createForegroundInfo(displayName, 0, "Preparing download..."))
+        runCatching { setForeground(createForegroundInfo(displayName, 0, "Preparing download...")) }
 
         // Duplicate-file check
         if (targetFile.exists() && targetFile.length() > 0L) {
@@ -210,13 +210,15 @@ class ModelDownloadWorker(
                             if (now - lastProgressUpdate > 600L) {
                                 lastProgressUpdate = now
                                 val pct = if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt() else 0
-                                setForegroundAsync(
-                                    createForegroundInfo(
-                                        displayName,
-                                        pct,
-                                        "${downloaded / (1024 * 1024)} / ${(totalBytes / (1024 * 1024)).coerceAtLeast(1)} MB"
+                                runCatching {
+                                    setForegroundAsync(
+                                        createForegroundInfo(
+                                            displayName,
+                                            pct,
+                                            "${downloaded / (1024 * 1024)} / ${(totalBytes / (1024 * 1024)).coerceAtLeast(1)} MB"
+                                        )
                                     )
-                                )
+                                }
                                 historyDao.upsert(
                                     DownloadHistoryEntity(
                                         id = downloadId,
@@ -274,6 +276,27 @@ class ModelDownloadWorker(
                         )
                         return Result.failure()
                     }
+                }
+
+                val invalidReason = validateLiteRtArtifact(partFile)
+                if (invalidReason != null) {
+                    partFile.delete()
+                    historyDao.upsert(
+                        DownloadHistoryEntity(
+                            id = downloadId,
+                            repoId = repoId,
+                            fileName = fileName,
+                            downloadUrl = downloadUrl,
+                            localPath = localPath,
+                            totalBytes = totalBytes,
+                            downloadedBytes = 0L,
+                            status = STATUS_FAILED,
+                            errorMessage = invalidReason,
+                            sha256Expected = expectedSha256,
+                            workRequestId = id.toString()
+                        )
+                    )
+                    return Result.failure()
                 }
 
                 if (!partFile.renameTo(targetFile)) {
@@ -349,6 +372,26 @@ class ModelDownloadWorker(
         }
         val actual = digest.digest().joinToString("") { "%02x".format(it) }
         return actual.equals(expectedHex.trim(), ignoreCase = true)
+    }
+
+    private fun validateLiteRtArtifact(file: File): String? {
+        if (!file.exists() || file.length() < 1024L * 1024L) {
+            val head = runCatching {
+                file.inputStream().use { input ->
+                    val buf = ByteArray(256)
+                    val read = input.read(buf)
+                    if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
+                }
+            }.getOrDefault("")
+            if (head.contains("git-lfs.github.com", ignoreCase = true)) {
+                return "Downloaded file is a Git-LFS pointer instead of model weights."
+            }
+            if (head.contains("<!doctype", ignoreCase = true) || head.contains("<html", ignoreCase = true)) {
+                return "Hugging Face returned a webpage instead of weights (model may be gated or require a token)."
+            }
+            return "Downloaded model file is too small (${file.length()} bytes) or incomplete."
+        }
+        return null
     }
 
     private fun ensureChannel() {

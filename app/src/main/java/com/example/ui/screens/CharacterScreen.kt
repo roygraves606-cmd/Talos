@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -77,6 +80,7 @@ import coil.compose.AsyncImage
 import com.example.character.CharacterMediaSlot
 import com.example.character.CharacterRating
 import com.example.character.RoleplayCharacterDraft
+import com.example.character.StagedCharacterCardImport
 import com.example.character.toDraft
 import com.example.data.local.DownloadedModelEntity
 import com.example.data.local.RoleplayCharacterEntity
@@ -106,10 +110,21 @@ fun CharactersScreen(
     onPickMedia: (Uri, CharacterMediaSlot) -> Unit,
     onPickGalleryMedia: (List<Uri>) -> Unit,
     onRemoveGalleryImage: (String) -> Unit,
-    onImportLorebook: (Uri) -> Unit
+    onImportLorebook: (Uri) -> Unit,
+    onImportCharacterPng: (Uri) -> Unit,
+    onConfirmImportCharacterPng: (String) -> Unit,
+    onDismissImportCharacterPng: () -> Unit
 ) {
     BackHandler(enabled = studioState.isEditing) {
         onCloseStudio()
+    }
+
+    val pngCardPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onImportCharacterPng(uri)
+        }
     }
 
     Box(
@@ -141,8 +156,10 @@ fun CharactersScreen(
             } else {
                 CharacterLibraryContent(
                     characters = characters,
+                    isParsingCardPng = studioState.isParsingCardPng,
                     onCreateCharacter = onOpenNewStudio,
                     onOpenGenerateModal = onOpenGenerateModal,
+                    onLaunchPngImport = { pngCardPicker.launch(arrayOf("image/png")) },
                     onEditCharacter = onEditCharacter,
                     onDeleteCharacter = onDeleteCharacter,
                     onStartChat = onStartRoleplayChat
@@ -159,6 +176,73 @@ fun CharactersScreen(
                 onGenerate = onAutoGenerateWithAi
             )
         }
+
+        if (studioState.isParsingCardPng) {
+            Dialog(onDismissRequest = {}) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.testTag("import_card_loading_dialog")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(22.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "Reading Character Card",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Inspecting PNG metadata chunks locally…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        studioState.stagedCardImport?.let { staged ->
+            ImportCharacterCardConfirmationDialog(
+                staged = staged,
+                onConfirm = onConfirmImportCharacterPng,
+                onDismiss = onDismissImportCharacterPng
+            )
+        }
+
+        studioState.cardImportError?.let { err ->
+            AlertDialog(
+                onDismissRequest = onDismissImportCharacterPng,
+                title = { Text("Character Card Import Failed") },
+                text = { Text(err) },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onDismissImportCharacterPng()
+                            pngCardPicker.launch(arrayOf("image/png"))
+                        }
+                    ) {
+                        Text("Choose Another PNG")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismissImportCharacterPng) {
+                        Text("Dismiss")
+                    }
+                },
+                modifier = Modifier.testTag("import_card_error_dialog")
+            )
+        }
     }
 }
 
@@ -166,8 +250,10 @@ fun CharactersScreen(
 @Composable
 private fun CharacterLibraryContent(
     characters: List<RoleplayCharacterEntity>,
+    isParsingCardPng: Boolean,
     onCreateCharacter: () -> Unit,
     onOpenGenerateModal: () -> Unit,
+    onLaunchPngImport: () -> Unit,
     onEditCharacter: (RoleplayCharacterEntity) -> Unit,
     onDeleteCharacter: (RoleplayCharacterEntity) -> Unit,
     onStartChat: (RoleplayCharacterEntity) -> Unit
@@ -199,41 +285,58 @@ private fun CharacterLibraryContent(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Characters", style = MaterialTheme.typography.headlineSmall)
-                        Text(
-                            "Offline local roleplay personas & lorebooks",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Characters", style = MaterialTheme.typography.headlineSmall)
+                            Text(
+                                "Offline local roleplay personas & lorebooks",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onOpenGenerateModal,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("ai_generate_character_btn")
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("AI Gen")
+                            }
+                            Button(
+                                onClick = onCreateCharacter,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("create_character_btn")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Create")
+                            }
+                        }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = onOpenGenerateModal,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("ai_generate_character_btn")
-                        ) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("AI Gen")
-                        }
-                        Button(
-                            onClick = onCreateCharacter,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("create_character_btn")
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Create")
-                        }
+
+                    OutlinedButton(
+                        onClick = onLaunchPngImport,
+                        enabled = !isParsingCardPng,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("import_character_png_btn")
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Import Character Card (.png)")
                     }
                 }
             }
@@ -765,6 +868,225 @@ private fun GenerateCharacterModal(
                         Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Generate Character")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ImportCharacterCardConfirmationDialog(
+    staged: StagedCharacterCardImport,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val parsed = staged.parsedCard
+    val draft = parsed.draft
+    var customDisplayName by remember(staged.stagedPngPath) {
+        mutableStateOf(draft.displayName)
+    }
+
+    val shortDesc = remember(draft) {
+        draft.description.ifBlank { draft.personality }
+            .ifBlank { draft.introduction }
+            .trim()
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(22.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+                .padding(18.dp)
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .testTag("import_card_confirmation_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Confirm Character Import",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                // Embedded PNG Portrait + Core Identity
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.size(width = 88.dp, height = 112.dp)
+                    ) {
+                        AsyncImage(
+                            model = File(staged.stagedPngPath),
+                            contentDescription = parsed.originalName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(16.dp))
+                                .testTag("import_card_portrait")
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = parsed.originalName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline)
+                        ) {
+                            Text(
+                                text = "${parsed.spec.label} · ${parsed.sourceChunkType}:${parsed.sourceKeyword}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        Text(
+                            text = "Offline PNG · Original image preserved",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (parsed.duplicateOfName != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "A character named \"${parsed.duplicateOfName}\" already exists. Saving as \"${draft.displayName}\" so nothing is overwritten.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = customDisplayName,
+                    onValueChange = { customDisplayName = it.take(RoleplayCharacterDraft.MAX_NAME_CHARS) },
+                    label = { Text("Saved Character Name") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("import_card_display_name_input")
+                )
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Description Preview",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (shortDesc.isNotBlank()) {
+                                shortDesc.take(360) + if (shortDesc.length > 360) "…" else ""
+                            } else {
+                                "No description text provided."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val badges = buildList {
+                        add(draft.rating.label)
+                        if (draft.tags.isNotEmpty()) add("${draft.tags.size} tag(s)")
+                        if (draft.lorebook.isNotEmpty()) add("${draft.lorebook.size} lore")
+                        if (draft.alternateFirstMessages.isNotEmpty()) add("${draft.alternateFirstMessages.size} alt greetings")
+                        if (draft.exampleDialogues.isNotEmpty()) add("${draft.exampleDialogues.size} examples")
+                    }
+                    badges.forEach { badge ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline)
+                        ) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("cancel_import_card_btn")
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { onConfirm(customDisplayName) },
+                        enabled = customDisplayName.isNotBlank(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("confirm_import_card_btn")
+                    ) {
+                        Text("Confirm Import")
                     }
                 }
             }

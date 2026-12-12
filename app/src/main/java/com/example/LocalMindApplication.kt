@@ -4,6 +4,7 @@ import android.app.Application
 import com.example.agent.AgentOrchestrator
 import com.example.character.CharacterGeneratorService
 import com.example.character.CharacterMediaManager
+import com.example.character.PngCharacterCardImporter
 import com.example.data.local.LocalMindDatabase
 import com.example.data.local.PreferencesRepository
 import com.example.documents.DocumentTemplateEngine
@@ -84,6 +85,8 @@ class LocalMindApplication : Application() {
         private set
     lateinit var characterGeneratorService: CharacterGeneratorService
         private set
+    lateinit var pngCardImporter: PngCharacterCardImporter
+        private set
 
     @Volatile
     private var latestOfflineMode = false
@@ -133,6 +136,7 @@ class LocalMindApplication : Application() {
         inferenceEngine = LiteRtLmInferenceEngine(this, hardwareDetector, compatibilityManager)
         characterMediaManager = CharacterMediaManager(this)
         characterGeneratorService = CharacterGeneratorService(inferenceEngine)
+        pngCardImporter = PngCharacterCardImporter(this, database.characterDao())
         gmailOAuthManager = GmailOAuthManager(this, cryptoManager)
         gmailApiClient = GmailApiClient()
 
@@ -174,7 +178,9 @@ class LocalMindApplication : Application() {
             mcpManager = mcpServerManager,
             prefsRepo = preferencesRepository,
             agentTaskDao = database.agentTaskDao(),
-            modelsDir = downloadManager.modelsDir
+            downloadedModelDao = database.downloadedModelDao(),
+            modelsDir = downloadManager.modelsDir,
+            workspaceDir = workspaceFileManager.rootDir
         )
 
         // Collect initial hardware telemetry on launch and create a default welcome note if workspace is empty

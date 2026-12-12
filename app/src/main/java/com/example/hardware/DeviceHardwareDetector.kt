@@ -173,7 +173,7 @@ class DeviceHardwareDetector(private val context: Context) {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         activityManager?.getMemoryInfo(memInfo)
-        return memInfo.lowMemory || memInfo.availMem < 320L * 1024L * 1024L
+        return memInfo.lowMemory || memInfo.availMem < 128L * 1024L * 1024L
     }
 
     private fun readAppMemoryUsageBytes(activityManager: ActivityManager?): Long {

@@ -12,6 +12,7 @@ import com.example.character.CharacterRating
 import com.example.character.LorebookImporter
 import com.example.character.RoleplayCharacterDraft
 import com.example.character.RoleplayPromptEngine
+import com.example.character.StagedCharacterCardImport
 import com.example.character.toDraft
 import com.example.data.local.AgentTaskEntity
 import com.example.data.local.ChatMessageEntity
@@ -80,7 +81,10 @@ data class CharacterStudioUiState(
     val currentStep: Int = 0,
     val showGenerateModal: Boolean = false,
     val isGeneratingAi: Boolean = false,
-    val aiGenerateError: String? = null
+    val aiGenerateError: String? = null,
+    val isParsingCardPng: Boolean = false,
+    val stagedCardImport: StagedCharacterCardImport? = null,
+    val cardImportError: String? = null
 )
 
 class WorkstationViewModel(application: Application) : AndroidViewModel(application) {
@@ -160,10 +164,21 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     )
 
     private var chatJob: Job? = null
+    private var lastLiveChatConvId: Long? = null
+    private var lastLiveChatEpoch: Long = -1L
 
     init {
         refreshHardware()
         refreshWorkspaceFiles()
+        // Auto-refresh workspace files whenever Agent completes a workflow
+        viewModelScope.launch {
+            app.agentOrchestrator.state.collect { st ->
+                if (st.status == com.example.agent.AgentRunStatus.COMPLETED) {
+                    refreshWorkspaceFiles()
+                    refreshHardware()
+                }
+            }
+        }
         // Periodic telemetry refresh every 4 seconds while ViewModel is active
         viewModelScope.launch {
             while (isActive) {
@@ -326,6 +341,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     db.downloadedModelDao().markLoaded(model.repoId, System.currentTimeMillis())
                     app.preferencesRepository.setActiveModelRepoId(model.repoId)
                     refreshHardware()
+                    _chatUi.update { it.copy(error = null) }
                     _snackbarMessage.value = "Loaded ${model.displayName} on ${backend.label}"
                 },
                 onFailure = { err ->
@@ -415,6 +431,10 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         val trimmed = text.trim()
         val cid = _chatUi.value.activeConversationId ?: return
         if (trimmed.isEmpty() || inferenceState.value.isGenerating) return
+        if (!inferenceState.value.isReady) {
+            _chatUi.update { it.copy(error = "No local model loaded yet. Tap the model pill above to load one.") }
+            return
+        }
 
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
@@ -423,6 +443,9 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             val conv = db.conversationDao().getById(cid)
             val characterDraft = conv?.characterId?.let { db.characterDao().getById(it)?.toDraft() }
             val userName = conv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User"
+            val currentEpoch = inferenceState.value.conversationEpoch
+            val needsHistoryReplay = priorMessages.isNotEmpty() &&
+                (lastLiveChatConvId != cid || lastLiveChatEpoch != currentEpoch)
 
             db.conversationDao().insertMessage(
                 ChatMessageEntity(conversationId = cid, role = "user", content = trimmed, createdAtMs = now)
@@ -432,7 +455,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             }
 
             // Build prompt sent to local model, dynamically injecting matched Lorebook items
-            // and initial roleplay greeting context without resetting LiteRT-LM KV cache.
+            // and replaying recent history cleanly when resuming after reload or Agent Mode.
             val promptForModel = buildString {
                 if (characterDraft != null) {
                     val recentTexts = priorMessages.takeLast(8).map { it.content } + trimmed
@@ -465,9 +488,29 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                             .append(":\n")
                             .append(openingAssistantMsg.content)
                             .append("]\n\n")
-                            .append(userName)
-                            .append(": ")
                     }
+                }
+                if (needsHistoryReplay && priorMessages.any { it.role == "user" }) {
+                    append("[Recent Conversation Context:\n")
+                    priorMessages.takeLast(6).forEach { m ->
+                        val speaker = if (m.role == "user") userName else (characterDraft?.effectiveCharName ?: "Assistant")
+                        append(speaker).append(": ").append(m.content.take(450)).append("\n")
+                    }
+                    append("]\n\n")
+                }
+                if (characterDraft != null && characterDraft.postHistoryInstructions.isNotBlank()) {
+                    append("[Post-History Instruction:\n")
+                    append(
+                        RoleplayPromptEngine.replaceMacros(
+                            characterDraft.postHistoryInstructions,
+                            characterDraft.effectiveCharName,
+                            userName
+                        )
+                    )
+                    append("\n]\n\n")
+                }
+                if (characterDraft != null) {
+                    append(userName).append(": ")
                 }
                 append(trimmed)
             }
@@ -488,6 +531,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     accumulator.append(chunk)
                     _chatUi.update { it.copy(streamingReply = accumulator.toString()) }
                 }
+                lastLiveChatConvId = cid
+                lastLiveChatEpoch = inferenceState.value.conversationEpoch
                 val reply = accumulator.toString().trim()
                 if (reply.isNotEmpty()) {
                     db.conversationDao().insertMessage(
@@ -581,17 +626,17 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 _snackbarMessage.value = "Enter a character Name in Step 2."
                 return
             }
-            draft.introduction.isBlank() -> {
+            draft.introduction.isBlank() && draft.description.isBlank() && draft.personality.isBlank() -> {
                 _characterStudio.update { it.copy(currentStep = 0) }
                 _snackbarMessage.value = "Add a brief Introduction in Step 1."
                 return
             }
-            draft.personality.isBlank() -> {
+            draft.personality.isBlank() && draft.description.isBlank() -> {
                 _characterStudio.update { it.copy(currentStep = 1) }
-                _snackbarMessage.value = "Describe the character's Personality in Step 2."
+                _snackbarMessage.value = "Describe the character's Description or Personality in Step 2."
                 return
             }
-            draft.scenario.isBlank() -> {
+            draft.scenario.isBlank() && draft.description.isBlank() -> {
                 _characterStudio.update { it.copy(currentStep = 1) }
                 _snackbarMessage.value = "Describe the Scenario in Step 2."
                 return
@@ -608,11 +653,99 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
+        val normalizedDraft = if (draft.introduction.isBlank()) {
+            val fallbackIntro = draft.description.ifBlank { draft.personality }
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(RoleplayCharacterDraft.MAX_INTRO_CHARS)
+            draft.copy(introduction = fallbackIntro)
+        } else {
+            draft
+        }
+
         viewModelScope.launch {
-            val entity = draft.toEntity()
+            val entity = normalizedDraft.toEntity()
             db.characterDao().upsert(entity)
             _characterStudio.update { it.copy(isEditing = false, showGenerateModal = false, aiGenerateError = null) }
             _snackbarMessage.value = "Saved character: ${entity.displayName}"
+        }
+    }
+
+    fun importCharacterCardPng(uri: Uri) {
+        if (_characterStudio.value.isParsingCardPng) return
+        viewModelScope.launch {
+            val previousStaged = _characterStudio.value.stagedCardImport
+            app.pngCardImporter.discardStagedImport(previousStaged)
+            _characterStudio.update {
+                it.copy(
+                    isParsingCardPng = true,
+                    stagedCardImport = null,
+                    cardImportError = null
+                )
+            }
+            val res = app.pngCardImporter.stageAndParsePngCard(uri)
+            res.fold(
+                onSuccess = { staged ->
+                    _characterStudio.update {
+                        it.copy(
+                            isParsingCardPng = false,
+                            stagedCardImport = staged,
+                            cardImportError = null
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _characterStudio.update {
+                        it.copy(
+                            isParsingCardPng = false,
+                            stagedCardImport = null,
+                            cardImportError = err.message ?: "Unable to read PNG character card."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun confirmImportCharacterCard(customDisplayName: String) {
+        val staged = _characterStudio.value.stagedCardImport ?: return
+        viewModelScope.launch {
+            val res = app.pngCardImporter.confirmAndSaveImport(staged, customDisplayName)
+            res.fold(
+                onSuccess = { saved ->
+                    _characterStudio.update {
+                        it.copy(
+                            stagedCardImport = null,
+                            cardImportError = null
+                        )
+                    }
+                    _snackbarMessage.value = "Imported character: ${saved.displayName}"
+                },
+                onFailure = { err ->
+                    _characterStudio.update {
+                        it.copy(
+                            stagedCardImport = null,
+                            cardImportError = err.message ?: "Failed to save imported character."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun dismissCharacterCardImport() {
+        val staged = _characterStudio.value.stagedCardImport
+        _characterStudio.update {
+            it.copy(
+                isParsingCardPng = false,
+                stagedCardImport = null,
+                cardImportError = null
+            )
+        }
+        if (staged != null) {
+            viewModelScope.launch {
+                app.pngCardImporter.discardStagedImport(staged)
+            }
         }
     }
 
@@ -912,6 +1045,10 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     fun cancelAgent() {
         app.agentOrchestrator.cancelCurrentTask()
+    }
+
+    fun clearAgentOutput() {
+        app.agentOrchestrator.clearTaskResult()
     }
 
     // ---- MCP Tools ----
