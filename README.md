@@ -35,7 +35,7 @@ User Request
 ## Build & APK Installation Instructions
 
 ### Prerequisites
-- Android Studio Ladybug / Meerkat+ (JDK 11+, Android SDK 36)
+- Android Studio Ladybug / Meerkat+ (JDK 21+, Android SDK 36)
 - Or CLI Gradle build:
 
 ```bash
