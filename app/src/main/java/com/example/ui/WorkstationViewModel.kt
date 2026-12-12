@@ -559,19 +559,34 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun saveGmailClientId(clientId: String) {
+        val trimmed = clientId.trim()
         viewModelScope.launch {
-            app.preferencesRepository.setGmailOAuthClientId(clientId)
-            _snackbarMessage.value = "Saved Gmail OAuth Client ID."
+            app.preferencesRepository.setGmailOAuthClientId(trimmed)
+            app.gmailOAuthManager.updateClientIdAvailability(trimmed)
+            _snackbarMessage.value = if (trimmed.isBlank()) {
+                "Cleared Gmail OAuth Client ID."
+            } else {
+                "Saved Gmail OAuth Client ID."
+            }
         }
     }
 
-    fun startGmailOAuth() {
+    fun startGmailOAuth(clientIdOverride: String? = null) {
         if (preferences.value.offlineMode) {
-            _snackbarMessage.value = "Disable Offline Mode to connect Gmail."
+            _snackbarMessage.value = "Disable Offline Mode in Settings to connect Gmail."
             return
         }
-        app.gmailOAuthManager.startOAuthFlow(preferences.value.gmailOAuthClientId).onFailure {
-            _snackbarMessage.value = it.message
+        val effectiveClientId = (clientIdOverride ?: preferences.value.gmailOAuthClientId).trim()
+        if (effectiveClientId.isEmpty()) {
+            _snackbarMessage.value = "Enter your Google OAuth Client ID in Settings -> Gmail MCP first."
+            return
+        }
+        viewModelScope.launch {
+            app.preferencesRepository.setGmailOAuthClientId(effectiveClientId)
+            app.gmailOAuthManager.updateClientIdAvailability(effectiveClientId)
+            app.gmailOAuthManager.startOAuthFlow(effectiveClientId).onFailure {
+                _snackbarMessage.value = it.message
+            }
         }
     }
 

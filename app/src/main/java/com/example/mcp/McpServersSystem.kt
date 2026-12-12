@@ -352,8 +352,18 @@ class GmailMcpServer(
         if (isOfflineMode()) {
             return McpToolCallResult(false, "Offline Mode is active. Gmail API calls are blocked until Offline Mode is disabled in Settings.")
         }
-        val token = oauthManager.getValidAccessToken(getClientId())
-            ?: return McpToolCallResult(false, "Gmail is not connected. Authorize Google OAuth 2.0 in Settings first.")
+        val clientId = getClientId().trim()
+        if (clientId.isBlank()) {
+            return McpToolCallResult(
+                false,
+                "Gmail OAuth Client ID is not configured. Open Settings -> Gmail MCP to add your Google OAuth Client ID and authorize Gmail."
+            )
+        }
+        val token = oauthManager.getValidAccessToken(clientId)
+            ?: return McpToolCallResult(
+                false,
+                "Gmail is not connected yet. Open Settings -> Gmail MCP and tap Authorize Gmail."
+            )
 
         return try {
             when (toolName) {

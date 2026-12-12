@@ -399,10 +399,12 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 statuses = mcpStatuses,
                                 logs = mcpLogs,
                                 toolOutput = mcpToolOutput,
+                                gmailAuthState = gmailAuth,
                                 onToggleServer = viewModel::toggleMcpServer,
                                 onExecuteTool = viewModel::executeMcpToolDirect,
                                 onDismissToolOutput = viewModel::dismissMcpToolOutput,
-                                onClearLogs = viewModel::clearMcpLogs
+                                onClearLogs = viewModel::clearMcpLogs,
+                                onOpenSettings = { navigateTo(SettingsRoute) }
                             )
                         }
                         composable<FilesRoute> {
@@ -434,7 +436,7 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onSetOfflineMode = viewModel::setOfflineMode,
                                 onSaveHfToken = viewModel::saveHuggingFaceToken,
                                 onSaveGmailClientId = viewModel::saveGmailClientId,
-                                onStartGmailOAuth = viewModel::startGmailOAuth,
+                                onStartGmailOAuth = { clientId -> viewModel.startGmailOAuth(clientId) },
                                 onDisconnectGmail = viewModel::disconnectGmail,
                                 onUpdateSecurityToggles = viewModel::updateSecurityToggles,
                                 onUpdateMaxIterations = viewModel::updateMaxAgentIterations

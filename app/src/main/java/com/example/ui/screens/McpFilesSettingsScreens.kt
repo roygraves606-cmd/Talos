@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -21,12 +24,16 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mail
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -56,6 +63,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.example.gmail.GmailOAuthManager
 import com.example.data.local.McpServerLogEntity
 import com.example.data.local.ThemeMode
 import com.example.data.local.WorkstationPreferences
@@ -79,10 +87,12 @@ fun McpToolsScreen(
     statuses: List<McpServerRuntimeStatus>,
     logs: List<McpServerLogEntity>,
     toolOutput: McpToolCallResult?,
+    gmailAuthState: GmailAuthState,
     onToggleServer: (String, Boolean) -> Unit,
     onExecuteTool: (String, Map<String, String>, Boolean) -> Unit,
     onDismissToolOutput: () -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     var selectedTool by remember { mutableStateOf<McpToolDescriptor?>(null) }
 
@@ -128,6 +138,33 @@ fun McpToolsScreen(
                         }
                     }
                     Text(srv.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (srv.serverId == "gmail_mcp" && !gmailAuthState.isConnected) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (gmailAuthState.hasClientIdConfigured) {
+                                    "Client ID saved — authorize Gmail in Settings."
+                                } else {
+                                    "Configure your Google OAuth Client ID in Settings."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberCaution,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onOpenSettings,
+                                modifier = Modifier.testTag("gmail_configure_settings_btn")
+                            ) {
+                                Icon(Icons.Default.Settings, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Settings")
+                            }
+                        }
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         srv.tools.forEach { tool ->
                             AssistChip(
@@ -194,6 +231,7 @@ fun McpToolsScreen(
     }
 
     toolOutput?.let { out ->
+        val mentionsSettings = out.output.contains("Settings", ignoreCase = true)
         AlertDialog(
             onDismissRequest = onDismissToolOutput,
             title = { Text(if (out.requiresConfirmationPrompt != null) "Confirmation Required" else if (out.success) "MCP Tool Result" else "MCP Tool Error") },
@@ -201,8 +239,18 @@ fun McpToolsScreen(
                 Text(out.requiresConfirmationPrompt ?: out.output, style = MaterialTheme.typography.bodySmall)
             },
             confirmButton = {
-                TextButton(onClick = onDismissToolOutput) { Text("Close") }
-            }
+                if (mentionsSettings) {
+                    Button(onClick = {
+                        onDismissToolOutput()
+                        onOpenSettings()
+                    }) { Text("Open Settings") }
+                } else {
+                    TextButton(onClick = onDismissToolOutput) { Text("Close") }
+                }
+            },
+            dismissButton = if (mentionsSettings) {
+                { TextButton(onClick = onDismissToolOutput) { Text("Close") } }
+            } else null
         )
     }
 }
@@ -375,13 +423,16 @@ fun SettingsScreen(
     onSetOfflineMode: (Boolean) -> Unit,
     onSaveHfToken: (String) -> Unit,
     onSaveGmailClientId: (String) -> Unit,
-    onStartGmailOAuth: () -> Unit,
+    onStartGmailOAuth: (String) -> Unit,
     onDisconnectGmail: () -> Unit,
     onUpdateSecurityToggles: (Boolean, Boolean) -> Unit,
     onUpdateMaxIterations: (Int) -> Unit
 ) {
+    val context = LocalContext.current
     var hfTokenInput by remember { mutableStateOf("") }
     var gmailClientIdInput by remember(prefs.gmailOAuthClientId) { mutableStateOf(prefs.gmailOAuthClientId) }
+    var showGmailGuide by remember { mutableStateOf(!gmailAuthState.isConnected && prefs.gmailOAuthClientId.isBlank()) }
+    var copiedRedirectUri by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -530,60 +581,138 @@ fun SettingsScreen(
             }
         }
 
-        // Gmail OAuth 2.0 PKCE
+        // Gmail OAuth 2.0 PKCE (User-Configurable in Settings)
         item {
+            val statusLabel = when {
+                gmailAuthState.isConnected -> "Connected"
+                gmailClientIdInput.isNotBlank() || gmailAuthState.hasClientIdConfigured -> "Client ID Ready"
+                else -> "Setup Required"
+            }
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    if (gmailAuthState.isConnected) EmeraldMint.copy(alpha = 0.5f)
+                    else AmberCaution.copy(alpha = 0.45f)
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Default.Mail, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Gmail MCP · Google OAuth 2.0", style = MaterialTheme.typography.titleMedium)
                         }
                         StatusDotPill(
-                            label = if (gmailAuthState.isConnected) "Connected" else "Disconnected",
+                            label = statusLabel,
                             active = gmailAuthState.isConnected
                         )
                     }
                     Text(
-                        "Uses PKCE (no client secret stored in APK) and encrypts OAuth tokens in Android Keystore. Redirect URI: com.aistudio.localmind.x7k9m2:/oauth2redirect",
+                        "Configure your own Google OAuth 2.0 Client ID directly here. Uses PKCE (zero client secrets in APK) and encrypts tokens in Android Keystore.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("OAuth Redirect URI", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                GmailOAuthManager.REDIRECT_URI,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        OutlinedButton(onClick = {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cb?.setPrimaryClip(ClipData.newPlainText("Gmail Redirect URI", GmailOAuthManager.REDIRECT_URI))
+                            copiedRedirectUri = true
+                        }) {
+                            Icon(Icons.Default.ContentCopy, null, Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (copiedRedirectUri) "Copied" else "Copy URI")
+                        }
+                    }
+
+                    TextButton(
+                        onClick = { showGmailGuide = !showGmailGuide },
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (showGmailGuide) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("How to set up your Gmail OAuth Client ID")
+                    }
+
+                    if (showGmailGuide) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    "1. Open Google Cloud Console -> APIs & Services -> Library and enable Gmail API.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    "2. Configure OAuth consent screen (External, add your Gmail as a Test User, scopes: gmail.readonly, gmail.compose, gmail.send).",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    "3. Create OAuth 2.0 Client ID (Android app with package '${GmailOAuthManager.REDIRECT_SCHEME}' and Custom URI Scheme enabled, or Installed/iOS-style custom scheme) using redirect '${GmailOAuthManager.REDIRECT_URI}'.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    "4. Paste your Client ID below, tap Save Client ID, and tap Authorize Gmail.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = gmailClientIdInput,
                         onValueChange = { gmailClientIdInput = it },
                         label = { Text("Google OAuth Client ID") },
+                        placeholder = { Text("1234567890-abc....apps.googleusercontent.com") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gmail_client_id_input")
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { onSaveGmailClientId(gmailClientIdInput) }) {
+                        OutlinedButton(
+                            onClick = { onSaveGmailClientId(gmailClientIdInput) },
+                            modifier = Modifier.testTag("save_gmail_client_id_btn")
+                        ) {
                             Text("Save Client ID")
                         }
                         if (gmailAuthState.isConnected) {
                             Button(onClick = onDisconnectGmail) { Text("Disconnect") }
                         } else {
                             Button(
-                                onClick = {
-                                    onSaveGmailClientId(gmailClientIdInput)
-                                    onStartGmailOAuth()
-                                },
-                                enabled = !prefs.offlineMode
+                                onClick = { onStartGmailOAuth(gmailClientIdInput) },
+                                enabled = !prefs.offlineMode && gmailClientIdInput.isNotBlank(),
+                                modifier = Modifier.testTag("authorize_gmail_btn")
                             ) { Text("Authorize Gmail") }
                         }
                     }
                     Text(
                         gmailAuthState.statusMessage,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (gmailAuthState.isConnected) EmeraldMint else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

@@ -67,7 +67,7 @@ class GmailOAuthManager(
         if (trimmed.isEmpty()) {
             return Result.failure(
                 IllegalStateException(
-                    "Set your Google OAuth 2.0 Android/Desktop Client ID in Settings or Secrets (GMAIL_OAUTH_CLIENT_ID) first."
+                    "Enter your Google OAuth 2.0 Client ID in Settings -> Gmail MCP first."
                 )
             )
         }

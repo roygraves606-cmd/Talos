@@ -14,6 +14,8 @@ import com.example.mcp.AndroidDeviceMcpServer
 import com.example.mcp.EmbeddedPythonRuntime
 import com.example.mcp.LocalMcpServerManager
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -122,10 +124,8 @@ class ExampleRobolectricTest {
         val unauthReq = okhttp3.Request.Builder()
             .url(deviceStatus.endpointUrl)
             .post(
-                okhttp3.RequestBody.create(
-                    null,
-                    """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
-                )
+                """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
+                    .toRequestBody("application/json".toMediaType())
             )
             .build()
         client.newCall(unauthReq).execute().use { resp ->
@@ -148,5 +148,23 @@ class ExampleRobolectricTest {
         )
         assertTrue(approved.success)
         assertTrue(approved.output.contains("42"))
+    }
+
+    @Test
+    fun `gmail mcp directs user to configure oauth in settings`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val app = context.applicationContext as LocalMindApplication
+
+        app.preferencesRepository.setGmailOAuthClientId("")
+        val unconfigured = app.mcpServerManager.callToolViaLoopbackMcp("gmail_list_drafts", emptyMap())
+        assertFalse(unconfigured.success)
+        assertTrue(unconfigured.output.contains("Settings -> Gmail MCP"))
+
+        app.preferencesRepository.setGmailOAuthClientId("12345-test.apps.googleusercontent.com")
+        // Give collector a moment to propagate preference update
+        kotlinx.coroutines.delay(100)
+        val needAuth = app.mcpServerManager.callToolViaLoopbackMcp("gmail_list_drafts", emptyMap())
+        assertFalse(needAuth.success)
+        assertTrue(needAuth.output.contains("Authorize Gmail"))
     }
 }

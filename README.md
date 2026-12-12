@@ -52,6 +52,13 @@ User Request
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+### GitHub Actions Automated APK Builds & Release Assets
+- Workflow: `.github/workflows/android-build-release.yml`
+- Runs automatically on pushes to `main` / `master`, `v*` tags, or manual **Actions -> Run workflow**.
+- Executes `:app:testDebugUnitTest`, builds **`LocalMind-AI-debug.apk`** (plus `LocalMind-AI-release.apk` if optional `ANDROID_KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` repo secrets are configured), uploads workflow artifacts, and attaches the `.apk` and `SHA256SUMS.txt` directly under **GitHub Releases -> Assets**.
+
 ### Optional Configuration (Gmail OAuth & Gated Hugging Face Models)
-- **Hugging Face**: Public repositories require no token. For gated repos, add your personal read token in **Settings → Hugging Face Access Token** (stored encrypted in Android Keystore).
-- **Gmail MCP**: Create an Android/Installed OAuth 2.0 Client ID in Google Cloud Console with redirect URI `com.aistudio.localmind.x7k9m2:/oauth2redirect`. Set `GMAIL_OAUTH_CLIENT_ID` in AI Studio Secrets or enter it in **Settings → Gmail MCP** and tap **Authorize Gmail**.
+- **Hugging Face**: Public repositories require no token. For gated repos, add your personal read token in **Settings -> Hugging Face Access Token** (stored encrypted in Android Keystore).
+- **Gmail MCP (User-Configured in Settings)**:
+  1. In Google Cloud Console, enable the **Gmail API** and create an **OAuth 2.0 Client ID** (Android app for package `com.aistudio.localmind.x7k9m2` with redirect URI `com.aistudio.localmind.x7k9m2:/oauth2redirect`).
+  2. In LocalMind AI, open **Settings -> Gmail MCP · Google OAuth 2.0**, paste your Client ID, tap **Save Client ID**, and tap **Authorize Gmail**.
