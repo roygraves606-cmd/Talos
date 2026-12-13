@@ -2,18 +2,24 @@ package com.example.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "localmind_settings")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "localmind_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 enum class ThemeMode(val label: String) {
     SYSTEM("System"),
@@ -37,28 +43,30 @@ data class WorkstationPreferences(
 
 class PreferencesRepository(private val context: Context) {
 
-    val preferencesFlow: Flow<WorkstationPreferences> = context.dataStore.data.map { prefs ->
-        val themeStr = prefs[KEY_THEME_MODE] ?: ThemeMode.DARK.name
-        val theme = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.DARK)
-        val buildClientId = runCatching { BuildConfig.GMAIL_OAUTH_CLIENT_ID }
-            .getOrDefault("")
-            .takeUnless { it == "YOUR_GOOGLE_OAUTH_CLIENT_ID" }
-            .orEmpty()
-        val savedClientId = prefs[KEY_GMAIL_CLIENT_ID].orEmpty()
-        WorkstationPreferences(
-            themeMode = theme,
-            offlineMode = prefs[KEY_OFFLINE_MODE] ?: false,
-            defaultTemperature = prefs[KEY_TEMPERATURE] ?: 0.7,
-            defaultTopP = prefs[KEY_TOP_P] ?: 0.95,
-            defaultTopK = prefs[KEY_TOP_K] ?: 40,
-            defaultContextLength = prefs[KEY_CONTEXT_LEN] ?: 4096,
-            maxAgentIterations = prefs[KEY_MAX_AGENT_ITERS] ?: 8,
-            requireCodeRunConfirmation = prefs[KEY_REQ_CODE_CONFIRM] ?: true,
-            requireFileDeleteConfirmation = prefs[KEY_REQ_DELETE_CONFIRM] ?: true,
-            gmailOAuthClientId = savedClientId.ifBlank { buildClientId },
-            activeModelRepoId = prefs[KEY_ACTIVE_MODEL_REPO]
-        )
-    }
+    val preferencesFlow: Flow<WorkstationPreferences> = context.dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            val themeStr = prefs[KEY_THEME_MODE] ?: ThemeMode.DARK.name
+            val theme = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.DARK)
+            val buildClientId = runCatching { BuildConfig.GMAIL_OAUTH_CLIENT_ID }
+                .getOrDefault("")
+                .takeUnless { it == "YOUR_GOOGLE_OAUTH_CLIENT_ID" }
+                .orEmpty()
+            val savedClientId = prefs[KEY_GMAIL_CLIENT_ID].orEmpty()
+            WorkstationPreferences(
+                themeMode = theme,
+                offlineMode = prefs[KEY_OFFLINE_MODE] ?: false,
+                defaultTemperature = prefs[KEY_TEMPERATURE] ?: 0.7,
+                defaultTopP = prefs[KEY_TOP_P] ?: 0.95,
+                defaultTopK = prefs[KEY_TOP_K] ?: 40,
+                defaultContextLength = prefs[KEY_CONTEXT_LEN] ?: 4096,
+                maxAgentIterations = prefs[KEY_MAX_AGENT_ITERS] ?: 8,
+                requireCodeRunConfirmation = prefs[KEY_REQ_CODE_CONFIRM] ?: true,
+                requireFileDeleteConfirmation = prefs[KEY_REQ_DELETE_CONFIRM] ?: true,
+                gmailOAuthClientId = savedClientId.ifBlank { buildClientId },
+                activeModelRepoId = prefs[KEY_ACTIVE_MODEL_REPO]
+            )
+        }
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.dataStore.edit { it[KEY_THEME_MODE] = mode.name }

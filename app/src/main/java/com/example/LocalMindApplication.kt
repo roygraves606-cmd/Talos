@@ -33,6 +33,8 @@ import com.example.mcp.PowerPointMcpServer
 import com.example.mcp.SearchMcpServer
 import com.example.mcp.WordMcpServer
 import com.example.security.KeystoreCryptoManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,7 +43,8 @@ import kotlinx.coroutines.launch
 
 class LocalMindApplication : Application() {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val appExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + appExceptionHandler)
 
     lateinit var database: LocalMindDatabase
         private set
@@ -141,12 +144,17 @@ class LocalMindApplication : Application() {
         gmailApiClient = GmailApiClient()
 
         appScope.launch {
-            preferencesRepository.preferencesFlow.collect { prefs ->
-                latestOfflineMode = prefs.offlineMode
-                latestRequireCodeConfirm = prefs.requireCodeRunConfirmation
-                latestRequireDeleteConfirm = prefs.requireFileDeleteConfirmation
-                latestGmailClientId = prefs.gmailOAuthClientId
-                gmailOAuthManager.updateClientIdAvailability(prefs.gmailOAuthClientId)
+            try {
+                preferencesRepository.preferencesFlow.collect { prefs ->
+                    latestOfflineMode = prefs.offlineMode
+                    latestRequireCodeConfirm = prefs.requireCodeRunConfirmation
+                    latestRequireDeleteConfirm = prefs.requireFileDeleteConfirmation
+                    latestGmailClientId = prefs.gmailOAuthClientId
+                    gmailOAuthManager.updateClientIdAvailability(prefs.gmailOAuthClientId)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
 
@@ -185,17 +193,26 @@ class LocalMindApplication : Application() {
 
         // Collect initial hardware telemetry on launch and create a default welcome note if workspace is empty
         appScope.launch {
-            hardwareDetector.collectSnapshot(downloadManager.modelsDir)
-            if (workspaceFileManager.listFiles().isEmpty()) {
-                workspaceFileManager.writeText(
-                    "README_workspace.txt",
-                    "LocalMind AI Workstation Workspace\nAll generated Excel, Word, PDF, PowerPoint, and Python files live privately here on your device."
-                )
+            try {
+                runCatching { hardwareDetector.collectSnapshot(downloadManager.modelsDir) }
+                runCatching {
+                    if (workspaceFileManager.listFiles().isEmpty()) {
+                        workspaceFileManager.writeText(
+                            "README_workspace.txt",
+                            "LocalMind AI Workstation Workspace\nAll generated Excel, Word, PDF, PowerPoint, and Python files live privately here on your device."
+                        )
+                    }
+                }
+                // Start Device MCP server by default on localhost
+                val initialPrefs = runCatching { preferencesRepository.preferencesFlow.first() }.getOrNull()
+                if (initialPrefs != null) {
+                    latestOfflineMode = initialPrefs.offlineMode
+                }
+                runCatching { mcpServerManager.startServer("device_mcp") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
-            // Start Device MCP server by default on localhost
-            val initialPrefs = preferencesRepository.preferencesFlow.first()
-            latestOfflineMode = initialPrefs.offlineMode
-            mcpServerManager.startServer("device_mcp")
         }
     }
 

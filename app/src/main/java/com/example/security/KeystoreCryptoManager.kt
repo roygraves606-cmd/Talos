@@ -45,19 +45,21 @@ class KeystoreCryptoManager(context: Context) {
             prefs.edit().remove(key).apply()
             return
         }
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-        val iv = cipher.iv
-        val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        runCatching {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+            val iv = cipher.iv
+            val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
 
-        val payload = ByteBuffer.allocate(4 + iv.size + cipherBytes.size)
-            .putInt(iv.size)
-            .put(iv)
-            .put(cipherBytes)
-            .array()
+            val payload = ByteBuffer.allocate(4 + iv.size + cipherBytes.size)
+                .putInt(iv.size)
+                .put(iv)
+                .put(cipherBytes)
+                .array()
 
-        val encoded = Base64.encodeToString(payload, Base64.NO_WRAP)
-        prefs.edit().putString(key, encoded).apply()
+            val encoded = Base64.encodeToString(payload, Base64.NO_WRAP)
+            prefs.edit().putString(key, encoded).apply()
+        }
     }
 
     fun getSecret(key: String): String? {
@@ -75,7 +77,7 @@ class KeystoreCryptoManager(context: Context) {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
             String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

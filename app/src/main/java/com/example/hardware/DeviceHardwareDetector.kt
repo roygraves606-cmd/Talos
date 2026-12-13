@@ -83,10 +83,53 @@ class DeviceHardwareDetector(private val context: Context) {
     @Volatile
     private var cachedGpuInfo: Pair<String, String>? = null
 
+    private val eglLock = Any()
+
+    /**
+     * Fast, zero-EGL, zero-disk-walk snapshot safe to call on Main Thread during ViewModel init.
+     * Full telemetry (EGL renderer, storage walk, thermal/battery) is loaded immediately on IO.
+     */
+    fun lightweightInitialSnapshot(): DeviceHardwareSnapshot {
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        runCatching { activityManager?.getMemoryInfo(memInfo) }
+        val totalRam = memInfo.totalMem.coerceAtLeast(0L)
+        val availRam = memInfo.availMem.coerceAtLeast(0L)
+        val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        val primaryArch = abis.firstOrNull() ?: System.getProperty("os.arch").orEmpty()
+        return DeviceHardwareSnapshot(
+            manufacturer = Build.MANUFACTURER.orEmpty().replaceFirstChar { it.uppercase() },
+            model = Build.MODEL.orEmpty(),
+            deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            androidVersion = Build.VERSION.RELEASE ?: "Unknown",
+            apiLevel = Build.VERSION.SDK_INT,
+            cpuArchitecture = primaryArch,
+            supportedAbis = abis,
+            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            totalPhysicalRamBytes = totalRam,
+            availablePhysicalRamBytes = availRam,
+            appRamUsedBytes = 0L,
+            totalStorageBytes = 0L,
+            freeStorageBytes = 0L,
+            downloadedModelsStorageBytes = 0L,
+            gpuRenderer = "Detecting...",
+            gpuVendor = Build.HARDWARE ?: "Android",
+            hasVulkanSupport = false,
+            vulkanHardwareLevel = 0,
+            hasOpenClHint = false,
+            supportedBackends = listOf(InferenceBackendCapability.CPU),
+            thermalStatus = ThermalCondition.NONE,
+            batteryLevelPercent = 100,
+            isCharging = false,
+            batteryTemperatureC = 25f,
+            isLowMemorySystemFlag = memInfo.lowMemory
+        )
+    }
+
     fun collectSnapshot(modelsDirectory: File? = null): DeviceHardwareSnapshot {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
-        activityManager?.getMemoryInfo(memInfo)
+        runCatching { activityManager?.getMemoryInfo(memInfo) }
 
         // Strictly use ActivityManager.MemoryInfo.totalMem (physical RAM reported by Linux kernel),
         // never OEM virtual/extended RAM or swap properties.
@@ -95,10 +138,11 @@ class DeviceHardwareDetector(private val context: Context) {
 
         val appRamUsed = readAppMemoryUsageBytes(activityManager)
 
-        val dataDir = context.filesDir ?: Environment.getDataDirectory()
-        val statFs = StatFs(dataDir.absolutePath)
-        val totalStorage = statFs.totalBytes
-        val freeStorage = statFs.availableBytes
+        val (totalStorage, freeStorage) = runCatching {
+            val dataDir = context.filesDir ?: Environment.getDataDirectory()
+            val statFs = StatFs(dataDir.absolutePath)
+            statFs.totalBytes to statFs.availableBytes
+        }.getOrDefault(0L to 0L)
 
         val modelsBytes = modelsDirectory?.let { calculateDirectorySize(it) } ?: 0L
 
@@ -142,7 +186,7 @@ class DeviceHardwareDetector(private val context: Context) {
             apiLevel = Build.VERSION.SDK_INT,
             cpuArchitecture = primaryArch,
             supportedAbis = abis,
-            cpuCores = Runtime.getRuntime().availableProcessors(),
+            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
             totalPhysicalRamBytes = totalRam,
             availablePhysicalRamBytes = availRam,
             appRamUsedBytes = appRamUsed,
@@ -166,14 +210,14 @@ class DeviceHardwareDetector(private val context: Context) {
     fun readAvailablePhysicalRamBytes(): Long {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
-        activityManager?.getMemoryInfo(memInfo)
+        runCatching { activityManager?.getMemoryInfo(memInfo) }
         return memInfo.availMem.coerceAtLeast(0L)
     }
 
     fun isMemoryCritical(): Boolean {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
-        activityManager?.getMemoryInfo(memInfo)
+        runCatching { activityManager?.getMemoryInfo(memInfo) }
         return memInfo.lowMemory || memInfo.availMem < 128L * 1024L * 1024L
     }
 
@@ -188,7 +232,7 @@ class DeviceHardwareDetector(private val context: Context) {
                 val rt = Runtime.getRuntime()
                 (rt.totalMemory() - rt.freeMemory()) + Debug.getNativeHeapAllocatedSize()
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             val rt = Runtime.getRuntime()
             (rt.totalMemory() - rt.freeMemory()) + Debug.getNativeHeapAllocatedSize()
         }
@@ -198,23 +242,26 @@ class DeviceHardwareDetector(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ThermalCondition.UNKNOWN
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
             ?: return ThermalCondition.UNKNOWN
-        return when (pm.currentThermalStatus) {
-            PowerManager.THERMAL_STATUS_NONE -> ThermalCondition.NONE
-            PowerManager.THERMAL_STATUS_LIGHT -> ThermalCondition.LIGHT
-            PowerManager.THERMAL_STATUS_MODERATE -> ThermalCondition.MODERATE
-            PowerManager.THERMAL_STATUS_SEVERE -> ThermalCondition.SEVERE
-            PowerManager.THERMAL_STATUS_CRITICAL -> ThermalCondition.CRITICAL
-            PowerManager.THERMAL_STATUS_EMERGENCY -> ThermalCondition.EMERGENCY
-            PowerManager.THERMAL_STATUS_SHUTDOWN -> ThermalCondition.SHUTDOWN
-            else -> ThermalCondition.UNKNOWN
-        }
+        return runCatching {
+            when (pm.currentThermalStatus) {
+                PowerManager.THERMAL_STATUS_NONE -> ThermalCondition.NONE
+                PowerManager.THERMAL_STATUS_LIGHT -> ThermalCondition.LIGHT
+                PowerManager.THERMAL_STATUS_MODERATE -> ThermalCondition.MODERATE
+                PowerManager.THERMAL_STATUS_SEVERE -> ThermalCondition.SEVERE
+                PowerManager.THERMAL_STATUS_CRITICAL -> ThermalCondition.CRITICAL
+                PowerManager.THERMAL_STATUS_EMERGENCY -> ThermalCondition.EMERGENCY
+                PowerManager.THERMAL_STATUS_SHUTDOWN -> ThermalCondition.SHUTDOWN
+                else -> ThermalCondition.UNKNOWN
+            }
+        }.getOrDefault(ThermalCondition.UNKNOWN)
     }
 
     private data class BatteryReading(val level: Int, val isCharging: Boolean, val temperatureC: Float)
 
     private fun readBatteryStatus(): BatteryReading {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        if (intent == null) return BatteryReading(100, false, 25f)
+        val intent = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull() ?: return BatteryReading(100, false, 25f)
         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
         val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
         val pct = if (level >= 0) (level * 100) / scale else 100
@@ -239,12 +286,24 @@ class DeviceHardwareDetector(private val context: Context) {
 
     private fun getGpuInfo(): Pair<String, String> {
         cachedGpuInfo?.let { return it }
-        val result = queryEglRenderer()
-        cachedGpuInfo = result
-        return result
+        synchronized(eglLock) {
+            cachedGpuInfo?.let { return it }
+            val result = queryGpuSafe()
+            cachedGpuInfo = result
+            return result
+        }
     }
 
-    private fun queryEglRenderer(): Pair<String, String> {
+    private fun queryGpuSafe(): Pair<String, String> {
+        // Check sysfs GPU model first (zero EGL side effects) on Qualcomm/Adreno devices
+        val sysfsModel = runCatching {
+            val file = File("/sys/class/kgsl/kgsl-3d0/gpu_model")
+            if (file.exists() && file.canRead()) file.readText().trim().takeIf { it.isNotBlank() } else null
+        }.getOrNull()
+        if (!sysfsModel.isNullOrBlank()) {
+            return sysfsModel to (if (sysfsModel.contains("Adreno", ignoreCase = true)) "Qualcomm" else (Build.SOC_MANUFACTURER.takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.isNotBlank() } ?: "Android"))
+        }
+
         var display: EGLDisplay? = null
         var context: EGLContext? = null
         var surface: EGLSurface? = null
@@ -284,7 +343,8 @@ class DeviceHardwareDetector(private val context: Context) {
                     EGL14.eglMakeCurrent(display, noSurface, noSurface, noContext)
                     if (surface != null && surface != noSurface) EGL14.eglDestroySurface(display, surface)
                     if (context != null && context != noContext) EGL14.eglDestroyContext(display, context)
-                    EGL14.eglTerminate(display)
+                    // Do NOT call EGL14.eglTerminate(EGL_DEFAULT_DISPLAY): Android HWUI/RenderThread
+                    // shares the process-wide default EGL display.
                 }
             } catch (_: Throwable) {
             }

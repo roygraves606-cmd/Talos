@@ -6,10 +6,14 @@ import android.net.Uri
 import android.util.Base64
 import androidx.browser.customtabs.CustomTabsIntent
 import com.example.security.KeystoreCryptoManager
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
@@ -39,7 +43,9 @@ class GmailOAuthManager(
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
-    private val _authState = MutableStateFlow(loadInitialState())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
+
+    private val _authState = MutableStateFlow(GmailAuthState())
     val authState: StateFlow<GmailAuthState> = _authState.asStateFlow()
 
     @Volatile
@@ -48,14 +54,27 @@ class GmailOAuthManager(
     @Volatile
     private var pendingClientId: String? = null
 
+    init {
+        scope.launch {
+            val loaded = loadInitialState()
+            _authState.value = _authState.value.copy(
+                isConnected = loaded.isConnected,
+                accountEmail = loaded.accountEmail,
+                statusMessage = loaded.statusMessage
+            )
+        }
+    }
+
     private fun loadInitialState(): GmailAuthState {
-        val token = crypto.getSecret(KeystoreCryptoManager.KEY_GMAIL_ACCESS_TOKEN)
-        val email = crypto.getSecret(KeystoreCryptoManager.KEY_GMAIL_ACCOUNT_EMAIL)
-        return GmailAuthState(
-            isConnected = !token.isNullOrBlank(),
-            accountEmail = email,
-            statusMessage = if (!token.isNullOrBlank()) "Connected (${email ?: "Google Account"})" else "Not connected"
-        )
+        return runCatching {
+            val token = crypto.getSecret(KeystoreCryptoManager.KEY_GMAIL_ACCESS_TOKEN)
+            val email = crypto.getSecret(KeystoreCryptoManager.KEY_GMAIL_ACCOUNT_EMAIL)
+            GmailAuthState(
+                isConnected = !token.isNullOrBlank(),
+                accountEmail = email,
+                statusMessage = if (!token.isNullOrBlank()) "Connected (${email ?: "Google Account"})" else "Not connected"
+            )
+        }.getOrDefault(GmailAuthState())
     }
 
     fun updateClientIdAvailability(clientId: String) {

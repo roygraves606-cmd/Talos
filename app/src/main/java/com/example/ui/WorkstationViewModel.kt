@@ -39,6 +39,8 @@ import com.example.mcp.McpServerRuntimeStatus
 import com.example.mcp.McpToolCallResult
 import com.example.security.KeystoreCryptoManager
 import com.example.service.LocalInferenceService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -95,7 +97,9 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     val preferences: StateFlow<WorkstationPreferences> = app.preferencesRepository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, WorkstationPreferences())
 
-    private val _hardware = MutableStateFlow(app.hardwareDetector.collectSnapshot(app.downloadManager.modelsDir))
+    private val vmExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+
+    private val _hardware = MutableStateFlow(app.hardwareDetector.lightweightInitialSnapshot())
     val hardware: StateFlow<DeviceHardwareSnapshot> = _hardware.asStateFlow()
 
     val downloadedModels: StateFlow<List<DownloadedModelEntity>> = app.downloadManager.downloadedModelsFlow
@@ -159,9 +163,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
-    val hasHfTokenSaved: StateFlow<Boolean> = MutableStateFlow(
-        !app.cryptoManager.getSecret(KeystoreCryptoManager.KEY_HF_TOKEN).isNullOrBlank()
-    )
+    private val _hasHfTokenSaved = MutableStateFlow(false)
+    val hasHfTokenSaved: StateFlow<Boolean> = _hasHfTokenSaved.asStateFlow()
 
     private var chatJob: Job? = null
     private var lastLiveChatConvId: Long? = null
@@ -170,56 +173,81 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     init {
         refreshHardware()
         refreshWorkspaceFiles()
+        viewModelScope.launch(Dispatchers.IO + vmExceptionHandler) {
+            _hasHfTokenSaved.value = runCatching {
+                !app.cryptoManager.getSecret(KeystoreCryptoManager.KEY_HF_TOKEN).isNullOrBlank()
+            }.getOrDefault(false)
+        }
         // Auto-refresh workspace files whenever Agent completes a workflow
-        viewModelScope.launch {
-            app.agentOrchestrator.state.collect { st ->
-                if (st.status == com.example.agent.AgentRunStatus.COMPLETED) {
-                    refreshWorkspaceFiles()
-                    refreshHardware()
+        viewModelScope.launch(vmExceptionHandler) {
+            try {
+                app.agentOrchestrator.state.collect { st ->
+                    if (st.status == com.example.agent.AgentRunStatus.COMPLETED) {
+                        refreshWorkspaceFiles()
+                        refreshHardware()
+                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
         // Periodic telemetry refresh every 4 seconds while ViewModel is active
-        viewModelScope.launch {
-            while (isActive) {
-                delay(4000)
-                refreshHardware()
+        viewModelScope.launch(vmExceptionHandler) {
+            try {
+                while (isActive) {
+                    delay(4000)
+                    refreshHardware()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
         // Sync chat sampler defaults from preferences
-        viewModelScope.launch {
-            preferences.collect { p ->
-                _chatUi.update {
-                    it.copy(
-                        temperature = p.defaultTemperature,
-                        topP = p.defaultTopP,
-                        topK = p.defaultTopK,
-                        contextLength = p.defaultContextLength
-                    )
-                }
-            }
-        }
-        // Ensure at least one conversation exists
-        viewModelScope.launch {
-            val existing = db.conversationDao().observeAll()
-            existing.collect { list ->
-                if (list.isEmpty()) {
-                    val newId = db.conversationDao().insert(
-                        ConversationEntity(
-                            title = "Local Session 1",
-                            modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
-                            systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT
-                        )
-                    )
-                    _chatUi.update { it.copy(activeConversationId = newId) }
-                } else if (_chatUi.value.activeConversationId == null) {
+        viewModelScope.launch(vmExceptionHandler) {
+            try {
+                preferences.collect { p ->
                     _chatUi.update {
                         it.copy(
-                            activeConversationId = list.first().id,
-                            systemPrompt = list.first().systemPrompt
+                            temperature = p.defaultTemperature,
+                            topP = p.defaultTopP,
+                            topK = p.defaultTopK,
+                            contextLength = p.defaultContextLength
                         )
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
+        }
+        // Ensure at least one conversation exists
+        viewModelScope.launch(vmExceptionHandler) {
+            try {
+                val existing = db.conversationDao().observeAll()
+                existing.collect { list ->
+                    if (list.isEmpty()) {
+                        val newId = db.conversationDao().insert(
+                            ConversationEntity(
+                                title = "Local Session 1",
+                                modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
+                                systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT
+                            )
+                        )
+                        _chatUi.update { it.copy(activeConversationId = newId) }
+                    } else if (_chatUi.value.activeConversationId == null) {
+                        _chatUi.update {
+                            it.copy(
+                                activeConversationId = list.first().id,
+                                systemPrompt = list.first().systemPrompt
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
     }
@@ -229,8 +257,10 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun refreshHardware() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _hardware.value = app.hardwareDetector.collectSnapshot(app.downloadManager.modelsDir)
+        viewModelScope.launch(Dispatchers.IO + vmExceptionHandler) {
+            runCatching {
+                _hardware.value = app.hardwareDetector.collectSnapshot(app.downloadManager.modelsDir)
+            }
         }
     }
 
@@ -1166,9 +1196,14 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun saveHuggingFaceToken(token: String) {
-        app.cryptoManager.putSecret(KeystoreCryptoManager.KEY_HF_TOKEN, token.trim())
-        (hasHfTokenSaved as MutableStateFlow).value = token.trim().isNotEmpty()
-        _snackbarMessage.value = if (token.isBlank()) "Hugging Face token cleared." else "Hugging Face token encrypted in Android Keystore."
+        val trimmed = token.trim()
+        _hasHfTokenSaved.value = trimmed.isNotEmpty()
+        viewModelScope.launch(Dispatchers.IO + vmExceptionHandler) {
+            runCatching {
+                app.cryptoManager.putSecret(KeystoreCryptoManager.KEY_HF_TOKEN, trimmed)
+            }
+        }
+        _snackbarMessage.value = if (trimmed.isEmpty()) "Hugging Face token cleared." else "Hugging Face token encrypted in Android Keystore."
     }
 
     fun saveGmailClientId(clientId: String) {

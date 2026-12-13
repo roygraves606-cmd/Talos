@@ -1,9 +1,13 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.example.agent.AgentActionParser
 import com.example.agent.AgentDecision
+import com.example.hardware.DeviceHardwareDetector
 import com.example.huggingface.ModelDownloadWorker
 import com.example.inference.LiteRtLmInferenceEngine
 import com.example.inference.LlamaCppRunner
@@ -14,6 +18,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -24,6 +29,37 @@ import java.nio.file.Files
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class AgentAndStabilityTest {
+
+    @get:Rule
+    val composeRule = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun `main activity launches cleanly and displays home screen`() {
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_screen").assertExists()
+
+        composeRule.onNodeWithTag("nav_models").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("models_screen").assertExists()
+
+        composeRule.onNodeWithTag("nav_characters").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("characters_screen").assertExists()
+
+        composeRule.onNodeWithTag("nav_home").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_screen").assertExists()
+    }
+
+    @Test
+    fun `lightweight initial hardware snapshot completes without EGL or disk failures`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val detector = DeviceHardwareDetector(context)
+        val snapshot = detector.lightweightInitialSnapshot()
+        assertTrue(snapshot.cpuCores >= 1)
+        assertTrue(snapshot.apiLevel > 0)
+        assertTrue(snapshot.supportedBackends.isNotEmpty())
+    }
 
     @Test
     fun `agent parser handles markdown fences, aliases, final variants, and plain-text fallback`() {

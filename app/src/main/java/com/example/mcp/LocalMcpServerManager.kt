@@ -3,6 +3,8 @@ package com.example.mcp
 import com.example.data.local.McpServerConfigEntity
 import com.example.data.local.McpServerDao
 import com.example.data.local.McpServerLogEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,7 +43,7 @@ class LocalMcpServerManager(
     private val servers: List<LocalMcpServer>,
     private val mcpDao: McpServerDao
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
     private val json = Json { ignoreUnknownKeys = true }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -68,25 +70,31 @@ class LocalMcpServerManager(
             )
         }
         scope.launch {
-            val saved = mcpDao.getConfigsOnce().associateBy { it.serverId }
-            servers.forEach { srv ->
-                val cfg = saved[srv.serverId]
-                if (cfg == null) {
-                    mcpDao.upsertConfig(
-                        McpServerConfigEntity(
-                            serverId = srv.serverId,
-                            displayName = srv.displayName,
-                            enabled = true,
-                            preferredPort = srv.preferredPort,
-                            description = srv.description
+            try {
+                val saved = mcpDao.getConfigsOnce().associateBy { it.serverId }
+                servers.forEach { srv ->
+                    val cfg = saved[srv.serverId]
+                    if (cfg == null) {
+                        mcpDao.upsertConfig(
+                            McpServerConfigEntity(
+                                serverId = srv.serverId,
+                                displayName = srv.displayName,
+                                enabled = true,
+                                preferredPort = srv.preferredPort,
+                                description = srv.description
+                            )
                         )
-                    )
-                    enabledMap[srv.serverId] = true
-                } else {
-                    enabledMap[srv.serverId] = cfg.enabled
+                        enabledMap[srv.serverId] = true
+                    } else {
+                        enabledMap[srv.serverId] = cfg.enabled
+                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            } finally {
+                publishStatuses()
             }
-            publishStatuses()
         }
     }
 

@@ -16,6 +16,7 @@ import com.example.data.local.DownloadHistoryEntity
 import com.example.data.local.DownloadedModelEntity
 import com.example.data.local.LocalMindDatabase
 import com.example.security.KeystoreCryptoManager
+import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -29,6 +30,16 @@ class ModelDownloadWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        return try {
+            doWorkInternal()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            Result.failure()
+        }
+    }
+
+    private suspend fun doWorkInternal(): Result {
         val downloadId = inputData.getString(KEY_DOWNLOAD_ID) ?: return Result.failure()
         val repoId = inputData.getString(KEY_REPO_ID) ?: return Result.failure()
         val fileName = inputData.getString(KEY_FILE_NAME) ?: return Result.failure()
@@ -107,9 +118,12 @@ class ModelDownloadWorker(
         val existingBytes = if (partFile.exists()) partFile.length() else 0L
 
         // Insufficient storage pre-check
-        val stat = StatFs((targetFile.parentFile ?: applicationContext.filesDir).absolutePath)
+        val availableStorageBytes = runCatching {
+            val stat = StatFs((targetFile.parentFile ?: applicationContext.filesDir).absolutePath)
+            stat.availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
         val remainingNeeded = (expectedBytes - existingBytes).coerceAtLeast(0L) + 128L * 1024L * 1024L
-        if (expectedBytes > 0L && stat.availableBytes < remainingNeeded) {
+        if (expectedBytes > 0L && availableStorageBytes < remainingNeeded) {
             historyDao.upsert(
                 DownloadHistoryEntity(
                     id = downloadId,
