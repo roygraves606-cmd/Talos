@@ -86,7 +86,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `raw GGUF model is rejected for direct LiteRT-LM execution`() {
+    fun `1B GGUF model is runnable via llama cpp fallback and fits 5GB free RAM`() {
         val ggufModel = ModelSpecForCompatibility(
             modelId = "org/llama-1b-gguf",
             displayName = "Llama-1B",
@@ -96,12 +96,56 @@ class ExampleUnitTest {
             weightSizeBytes = 750L * 1024 * 1024,
             contextLength = 4096,
             runtimeFormat = RuntimeFormatSupport.GGUF,
+            primaryArtifactName = "llama-1b-q4_k_m.gguf",
+            requiresConversion = false,
+            supportsGpuBackend = false
+        )
+        val report = compatManager.evaluate(ggufModel, fakeSnapshot(totalRamGb = 8, availRamGb = 5))
+        assertEquals(CompatibilityTier.GREEN, report.tier)
+        assertTrue(report.canDownload)
+        assertTrue(report.canRunOnDevice)
+        assertEquals(InferenceBackendCapability.LLAMA_CPP, report.recommendedBackend)
+    }
+
+    @Test
+    fun `multi-quant 1B GGUF huggingface repo does not sum all quants and is not blocked on 5GB RAM`() {
+        val filter = HuggingFaceCompatibilityFilter(compatManager)
+        val dto = HfModelSummaryDto(
+            id = "bartowski/Llama-3.2-1B-Instruct-GGUF",
+            author = "bartowski",
+            pipelineTag = "text-generation",
+            siblings = listOf(
+                HfSiblingDto("Llama-3.2-1B-Instruct-Q4_K_M.gguf", size = 808_000_000L),
+                HfSiblingDto("Llama-3.2-1B-Instruct-Q8_0.gguf", size = 1_320_000_000L),
+                HfSiblingDto("Llama-3.2-1B-Instruct-F16.gguf", size = 2_480_000_000L),
+                HfSiblingDto("README.md", size = 4096L)
+            )
+        )
+        val analyzed = filter.analyzeModel(dto, fakeSnapshot(totalRamGb = 8, availRamGb = 5))
+        assertEquals("Llama-3.2-1B-Instruct-Q4_K_M.gguf", analyzed.selectedRuntimeFile?.fileName)
+        assertEquals(RuntimeFormatSupport.GGUF, analyzed.runtimeFormat)
+        assertFalse(analyzed.requiresConversion)
+        assertTrue(analyzed.compatibility?.canDownload == true)
+        assertTrue(analyzed.compatibility?.canRunOnDevice == true)
+        assertEquals(CompatibilityTier.GREEN, analyzed.compatibility?.tier)
+    }
+
+    @Test
+    fun `raw Safetensors repo is flagged non-runnable on device`() {
+        val stModel = ModelSpecForCompatibility(
+            modelId = "org/model-1b-safetensors",
+            displayName = "Model-1B",
+            architecture = "Qwen",
+            parameterBillions = 1.0,
+            quantization = "FP16",
+            weightSizeBytes = 2000L * 1024 * 1024,
+            contextLength = 4096,
+            runtimeFormat = RuntimeFormatSupport.SAFETENSORS,
             primaryArtifactName = null,
             requiresConversion = true,
             supportsGpuBackend = false
         )
-        val report = compatManager.evaluate(ggufModel, fakeSnapshot(totalRamGb = 8, availRamGb = 5))
-        assertEquals(CompatibilityTier.RED, report.tier)
+        val report = compatManager.evaluate(stModel, fakeSnapshot(totalRamGb = 8, availRamGb = 5))
         assertFalse(report.canRunOnDevice)
     }
 

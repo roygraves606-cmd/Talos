@@ -54,8 +54,13 @@ class ModelDownloadWorker(
         val partFile = File("$localPath.part")
         targetFile.parentFile?.mkdirs()
 
+        val notifId = notificationIdFor(downloadId)
         ensureChannel()
-        runCatching { setForeground(createForegroundInfo(displayName, 0, "Preparing download...")) }
+        try {
+            setForeground(createForegroundInfo(notifId, displayName, 0, "Preparing download..."))
+        } catch (_: Throwable) {
+            // Continue safely even if OS delays foreground promotion when multiple downloads start
+        }
 
         // Duplicate-file check
         if (targetFile.exists() && targetFile.length() > 0L) {
@@ -207,18 +212,15 @@ class ModelDownloadWorker(
                             downloaded += read
 
                             val now = System.currentTimeMillis()
-                            if (now - lastProgressUpdate > 600L) {
+                            if (now - lastProgressUpdate > 850L) {
                                 lastProgressUpdate = now
                                 val pct = if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt() else 0
-                                runCatching {
-                                    setForegroundAsync(
-                                        createForegroundInfo(
-                                            displayName,
-                                            pct,
-                                            "${downloaded / (1024 * 1024)} / ${(totalBytes / (1024 * 1024)).coerceAtLeast(1)} MB"
-                                        )
-                                    )
-                                }
+                                updateNotificationSafely(
+                                    notifId,
+                                    displayName,
+                                    pct,
+                                    "${downloaded / (1024 * 1024)} / ${(totalBytes / (1024 * 1024)).coerceAtLeast(1)} MB"
+                                )
                                 historyDao.upsert(
                                     DownloadHistoryEntity(
                                         id = downloadId,
@@ -278,7 +280,7 @@ class ModelDownloadWorker(
                     }
                 }
 
-                val invalidReason = validateLiteRtArtifact(partFile)
+                val invalidReason = validateModelArtifact(partFile, fileName)
                 if (invalidReason != null) {
                     partFile.delete()
                     historyDao.upsert(
@@ -374,7 +376,7 @@ class ModelDownloadWorker(
         return actual.equals(expectedHex.trim(), ignoreCase = true)
     }
 
-    private fun validateLiteRtArtifact(file: File): String? {
+    private fun validateModelArtifact(file: File, fileName: String): String? {
         if (!file.exists() || file.length() < 1024L * 1024L) {
             val head = runCatching {
                 file.inputStream().use { input ->
@@ -390,6 +392,21 @@ class ModelDownloadWorker(
                 return "Hugging Face returned a webpage instead of weights (model may be gated or require a token)."
             }
             return "Downloaded model file is too small (${file.length()} bytes) or incomplete."
+        }
+        if (fileName.endsWith(".gguf", ignoreCase = true)) {
+            val validMagic = runCatching {
+                file.inputStream().use { input ->
+                    val hdr = ByteArray(4)
+                    input.read(hdr) == 4 &&
+                        hdr[0] == 'G'.code.toByte() &&
+                        hdr[1] == 'G'.code.toByte() &&
+                        hdr[2] == 'U'.code.toByte() &&
+                        hdr[3] == 'F'.code.toByte()
+                }
+            }.getOrDefault(false)
+            if (!validMagic) {
+                return "Downloaded GGUF file has an invalid header."
+            }
         }
         return null
     }
@@ -409,24 +426,39 @@ class ModelDownloadWorker(
         }
     }
 
-    private fun createForegroundInfo(modelName: String, progress: Int, detail: String): ForegroundInfo {
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+    private fun updateNotificationSafely(notifId: Int, modelName: String, progress: Int, detail: String) {
+        runCatching {
+            val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.notify(notifId, buildProgressNotification(modelName, progress, detail))
+        }
+    }
+
+    private fun buildProgressNotification(modelName: String, progress: Int, detail: String) =
+        NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Downloading $modelName")
             .setContentText(detail)
+            .setOnlyAlertOnce(true)
             .setProgress(100, progress.coerceIn(0, 100), progress == 0)
             .setOngoing(true)
             .build()
+
+    private fun createForegroundInfo(notifId: Int, modelName: String, progress: Int, detail: String): ForegroundInfo {
+        val notification = buildProgressNotification(modelName, progress, detail)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ForegroundInfo(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            ForegroundInfo(notifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            ForegroundInfo(NOTIF_ID, notification)
+            ForegroundInfo(notifId, notification)
         }
     }
 
     companion object {
         const val CHANNEL_ID = "localmind_downloads"
-        const val NOTIF_ID = 4102
+        const val NOTIF_ID_BASE = 4200
+
+        fun notificationIdFor(downloadId: String): Int {
+            return NOTIF_ID_BASE + ((downloadId.hashCode() and 0x7FFFFFFF) % 10000)
+        }
 
         const val KEY_DOWNLOAD_ID = "download_id"
         const val KEY_REPO_ID = "repo_id"

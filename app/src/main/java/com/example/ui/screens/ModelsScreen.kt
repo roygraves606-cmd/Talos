@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -165,7 +166,7 @@ fun ModelsScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            "Download a compatible .litertlm model from Hugging Face Hub below to chat 100% offline.",
+                            "Download a .litertlm or .gguf model from Hugging Face Hub below to chat 100% offline.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -174,7 +175,7 @@ fun ModelsScreen(
             }
         }
 
-        items(downloadedModels, key = { it.repoId }) { model ->
+        items(downloadedModels.distinctBy { it.repoId }, key = { "local_${it.repoId}" }) { model ->
             val isLoaded = inferenceState.activeModel?.repoId == model.repoId && inferenceState.isReady
             val isLoadingThis = inferenceState.isLoading && inferenceState.activeModel?.repoId == model.repoId
             val compat = remember(model.repoId, model.fileSizeBytes) { evaluateLocalCompatibility(model) }
@@ -352,7 +353,7 @@ fun ModelsScreen(
         // Active / Recent Downloads
         if (downloadHistory.isNotEmpty()) {
             item { SectionHeader("Downloads") }
-            items(downloadHistory.take(6), key = { it.id }) { item ->
+            items(downloadHistory.distinctBy { it.id }.take(6), key = { "hist_${it.id}" }) { item ->
                 val pct = if (item.totalBytes > 0L) (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -504,7 +505,7 @@ fun ModelsScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "Runnable .litertlm only",
+                        "LiteRT-LM (.litertlm) only",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -632,7 +633,7 @@ fun ModelsScreen(
         }
 
         // Editorial Discovery Model Cards
-        items(discoveryState.results, key = { it.repoId }) { model ->
+        items(discoveryState.results.distinctBy { it.repoId }, key = { "hub_${it.repoId}" }) { model ->
             val compat = model.compatibility
             val org = model.repoId.substringBefore("/", missingDelimiterValue = "community")
             val shortName = model.repoId.substringAfter("/", missingDelimiterValue = model.displayName)
@@ -771,7 +772,7 @@ fun ModelsScreen(
                         }
                         Button(
                             onClick = { onDownloadModel(model) },
-                            enabled = !offlineMode && !model.requiresConversion && compat?.canDownload == true && model.selectedRuntimeFile != null,
+                            enabled = !offlineMode && compat?.canDownload == true && model.selectedRuntimeFile != null,
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.primary,
@@ -818,7 +819,10 @@ fun ModelsScreen(
             onDismissRequest = onDismissDetail,
             title = { Text(detail.repoId, style = MaterialTheme.typography.titleMedium) },
             text = {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     item {
                         detail.compatibility?.let { c ->
                             CompatibilityTierBadge(c.tier)
@@ -857,7 +861,7 @@ fun ModelsScreen(
                         Spacer(Modifier.height(6.dp))
                         Text("Repository Files (${detail.files.size})", style = MaterialTheme.typography.titleSmall)
                     }
-                    items(detail.files.take(25)) { f ->
+                    items(detail.files.distinctBy { it.fileName }.take(25), key = { it.fileName }) { f ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -865,8 +869,8 @@ fun ModelsScreen(
                             Text(
                                 f.fileName,
                                 style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (f.isRunnableLiteRtLm) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (f.isRunnableLiteRtLm) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (f.isRunnableLiteRtLm || f.isRunnableGguf) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (f.isRunnableLiteRtLm || f.isRunnableGguf) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -886,7 +890,7 @@ fun ModelsScreen(
                         onDownloadModel(detail)
                         onDismissDetail()
                     },
-                    enabled = !offlineMode && !detail.requiresConversion && detail.compatibility?.canDownload == true && detail.selectedRuntimeFile != null
+                    enabled = !offlineMode && detail.compatibility?.canDownload == true && detail.selectedRuntimeFile != null
                 ) {
                     Text("Download")
                 }

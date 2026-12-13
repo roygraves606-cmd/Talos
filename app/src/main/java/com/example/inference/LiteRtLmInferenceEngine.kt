@@ -86,6 +86,9 @@ class LiteRtLmInferenceEngine(
     @Volatile
     private var activeAgentConversation: Conversation? = null
     private var currentSettings: InferenceSamplerSettings = InferenceSamplerSettings()
+    private val llamaCppRunner = LlamaCppRunner(context)
+    @Volatile
+    private var useLlamaCppRuntime = false
 
     private val crashPrefs by lazy {
         context.getSharedPreferences("litert_crash_guard", Context.MODE_PRIVATE)
@@ -111,11 +114,16 @@ class LiteRtLmInferenceEngine(
                 return@withContext Result.failure(IllegalStateException(fileCheckError))
             }
 
+            val isGgufModel = LlamaCppRunner.isGgufCandidate(file)
+
             // If same model and ready (and backend matches if explicitly specified), keep active engine
             val curState = _state.value
-            val backendMatches = preferredBackend == null || curState.activeBackend == preferredBackend
-            if (curState.isReady && curState.activeModel?.repoId == model.repoId && engine != null && backendMatches) {
-                if (settings != currentSettings || conversation == null) {
+            val backendMatches = preferredBackend == null ||
+                curState.activeBackend == preferredBackend ||
+                (isGgufModel && curState.activeBackend == InferenceBackendCapability.LLAMA_CPP)
+            val runtimeAlive = if (useLlamaCppRuntime) llamaCppRunner.isLoaded(file.absolutePath) else engine != null
+            if (curState.isReady && curState.activeModel?.repoId == model.repoId && runtimeAlive && backendMatches) {
+                if (settings != currentSettings || (!useLlamaCppRuntime && conversation == null)) {
                     recreateConversationLocked(settings)
                 }
                 return@withContext Result.success(curState.activeBackend ?: InferenceBackendCapability.CPU)
@@ -123,6 +131,7 @@ class LiteRtLmInferenceEngine(
 
             // Immediate pre-load RAM recheck
             val snapshot = hardwareDetector.collectSnapshot()
+            val runtimeFormat = if (isGgufModel) RuntimeFormatSupport.GGUF else RuntimeFormatSupport.LITERT_LM
             val spec = ModelSpecForCompatibility(
                 modelId = model.repoId,
                 displayName = model.displayName,
@@ -131,7 +140,7 @@ class LiteRtLmInferenceEngine(
                 quantization = model.quantization,
                 weightSizeBytes = model.fileSizeBytes,
                 contextLength = settings.contextLength,
-                runtimeFormat = RuntimeFormatSupport.LITERT_LM,
+                runtimeFormat = runtimeFormat,
                 primaryArtifactName = model.fileName,
                 requiresConversion = false,
                 supportsGpuBackend = model.supportsGpu
@@ -155,6 +164,57 @@ class LiteRtLmInferenceEngine(
             }
 
             releaseInternalLocked()
+
+            // Direct llama.cpp path for GGUF models or explicit LLAMA_CPP request
+            if (isGgufModel || preferredBackend == InferenceBackendCapability.LLAMA_CPP) {
+                val fallbackFile = LlamaCppRunner.findFallbackGgufFile(file)
+                if (fallbackFile != null) {
+                    _state.update {
+                        it.copy(
+                            activeModel = model,
+                            activeBackend = InferenceBackendCapability.LLAMA_CPP,
+                            isLoading = true,
+                            isReady = false,
+                            lastError = null,
+                            memoryPressureWarning = compat.warnings.firstOrNull(),
+                            estimatedModelRamBytes = compat.estimatedTotalRuntimeRamBytes
+                        )
+                    }
+                    val llamaRes = llamaCppRunner.loadModel(fallbackFile, settings, snapshot)
+                    return@withContext llamaRes.fold(
+                        onSuccess = {
+                            useLlamaCppRuntime = true
+                            currentSettings = settings
+                            _state.update {
+                                it.copy(
+                                    activeModel = model,
+                                    activeBackend = InferenceBackendCapability.LLAMA_CPP,
+                                    isLoading = false,
+                                    isReady = true,
+                                    lastError = null,
+                                    estimatedModelRamBytes = compat.estimatedTotalRuntimeRamBytes,
+                                    conversationEpoch = it.conversationEpoch + 1L
+                                )
+                            }
+                            Result.success(InferenceBackendCapability.LLAMA_CPP)
+                        },
+                        onFailure = { err ->
+                            useLlamaCppRuntime = false
+                            val msg = err.message ?: "llama.cpp failed to load model."
+                            _state.update {
+                                it.copy(
+                                    activeModel = null,
+                                    activeBackend = null,
+                                    isLoading = false,
+                                    isReady = false,
+                                    lastError = msg
+                                )
+                            }
+                            Result.failure(err)
+                        }
+                    )
+                }
+            }
 
             // Crash-recovery guard: detect if a previous native C++ crash killed the process mid-init
             val repoKey = sha256Short("${model.repoId}:${file.name}")
@@ -182,12 +242,10 @@ class LiteRtLmInferenceEngine(
                 }
             }
 
-            // Default auto backend is CPU (XNNPACK): loads in ~1-4s and avoids OpenCL shader hangs/aborts.
-            // GPU is opt-in via explicit preferredBackend == GPU (and falls back cleanly to CPU on Kotlin errors).
-            val wantsGpu = preferredBackend == InferenceBackendCapability.GPU &&
-                !blockGpuForThisLoad &&
+            val gpuSupported = !blockGpuForThisLoad &&
                 model.supportsGpu &&
                 snapshot.supportedBackends.contains(InferenceBackendCapability.GPU)
+            val wantsGpu = preferredBackend == InferenceBackendCapability.GPU && gpuSupported
 
             _state.update {
                 it.copy(
@@ -204,10 +262,18 @@ class LiteRtLmInferenceEngine(
             var loadedBackend: InferenceBackendCapability? = null
             var lastInitError: Throwable? = null
 
-            val candidateBackends = if (wantsGpu) {
-                listOf(InferenceBackendCapability.GPU to Backend.GPU(), InferenceBackendCapability.CPU to Backend.CPU())
-            } else {
-                listOf(InferenceBackendCapability.CPU to Backend.CPU())
+            // Try requested backend first, then automatically fail over to alternate LiteRT-LM backend
+            // if a .litertlm bundle lacks tf_lite_prefill_decode for CPU or GPU specifically.
+            val candidateBackends = when {
+                wantsGpu -> listOf(
+                    InferenceBackendCapability.GPU to Backend.GPU(),
+                    InferenceBackendCapability.CPU to Backend.CPU()
+                )
+                gpuSupported -> listOf(
+                    InferenceBackendCapability.CPU to Backend.CPU(),
+                    InferenceBackendCapability.GPU to Backend.GPU()
+                )
+                else -> listOf(InferenceBackendCapability.CPU to Backend.CPU())
             }
 
             for ((cap, backendObj) in candidateBackends) {
@@ -243,7 +309,36 @@ class LiteRtLmInferenceEngine(
             }
 
             if (engine == null || loadedBackend == null) {
-                val errMsg = lastInitError?.message ?: "Failed to initialize LiteRT-LM engine."
+                // Automatic llama.cpp fallback if LiteRT-LM fails or does not support the model
+                val fallbackGguf = LlamaCppRunner.findFallbackGgufFile(file)
+                if (fallbackGguf != null) {
+                    val llamaRes = llamaCppRunner.loadModel(fallbackGguf, settings, snapshot)
+                    if (llamaRes.isSuccess) {
+                        useLlamaCppRuntime = true
+                        currentSettings = settings
+                        val liteErr = lastInitError?.message?.take(120) ?: "LiteRT-LM unsupported"
+                        _state.update {
+                            it.copy(
+                                activeModel = model,
+                                activeBackend = InferenceBackendCapability.LLAMA_CPP,
+                                isLoading = false,
+                                isReady = true,
+                                lastError = null,
+                                memoryPressureWarning = "LiteRT-LM unavailable ($liteErr); running via llama.cpp fallback.",
+                                estimatedModelRamBytes = compat.estimatedTotalRuntimeRamBytes,
+                                conversationEpoch = it.conversationEpoch + 1L
+                            )
+                        }
+                        return@withContext Result.success(InferenceBackendCapability.LLAMA_CPP)
+                    }
+                }
+
+                val rawMsg = lastInitError?.message ?: "Failed to initialize LiteRT-LM engine."
+                val errMsg = if (rawMsg.contains("tf_lite_prefill_decode", ignoreCase = true)) {
+                    "$rawMsg\n\nTip: This .litertlm bundle lacks a compatible tf_lite_prefill_decode subgraph for this runtime/backend and contains no GGUF fallback weights. Try deleting and re-downloading, or download a .gguf model to run on llama.cpp."
+                } else {
+                    rawMsg
+                }
                 _state.update {
                     it.copy(
                         activeModel = null,
@@ -256,6 +351,7 @@ class LiteRtLmInferenceEngine(
                 return@withContext Result.failure(IllegalStateException(errMsg, lastInitError))
             }
 
+            useLlamaCppRuntime = false
             return@withContext try {
                 recreateConversationLocked(settings)
                 _state.update {
@@ -281,7 +377,11 @@ class LiteRtLmInferenceEngine(
     suspend fun resetConversation(settings: InferenceSamplerSettings = currentSettings) =
         withContext(engineDispatcher) {
             mutex.withLock {
-                if (engine != null && _state.value.isReady) {
+                if (useLlamaCppRuntime && _state.value.isReady) {
+                    currentSettings = settings
+                    llamaCppRunner.resetConversation(settings)
+                    _state.update { it.copy(conversationEpoch = it.conversationEpoch + 1L) }
+                } else if (engine != null && _state.value.isReady) {
                     recreateConversationLocked(settings)
                 } else {
                     currentSettings = settings
@@ -293,10 +393,10 @@ class LiteRtLmInferenceEngine(
         prompt: String,
         settings: InferenceSamplerSettings = currentSettings
     ): Flow<String> = channelFlow {
-        val activeConv = withContext(engineDispatcher) {
+        val isLlama = withContext(engineDispatcher) {
             mutex.withLock {
-                if (!_state.value.isReady || engine == null) {
-                    throw IllegalStateException("No local model is loaded. Download and load a .litertlm model first.")
+                if (!_state.value.isReady || (!useLlamaCppRuntime && engine == null)) {
+                    throw IllegalStateException("No local model is loaded. Download and load a .litertlm or .gguf model first.")
                 }
                 if (_state.value.isGenerating) {
                     throw IllegalStateException("Generation is already in progress.")
@@ -307,13 +407,45 @@ class LiteRtLmInferenceEngine(
                     _state.update { it.copy(memoryPressureWarning = msg, lastError = msg) }
                     throw IllegalStateException(msg)
                 }
-                if (settings != currentSettings || conversation == null) {
+                if (!useLlamaCppRuntime && (settings != currentSettings || conversation == null)) {
                     recreateConversationLocked(settings)
                 }
                 _state.update { it.copy(isGenerating = true, lastError = null) }
-                conversation
+                useLlamaCppRuntime
             }
-        } ?: throw IllegalStateException("Conversation could not be initialized.")
+        }
+
+        if (isLlama) {
+            val snapshot = hardwareDetector.collectSnapshot()
+            try {
+                withContext(engineDispatcher) {
+                    llamaCppRunner.streamChat(
+                        prompt = prompt,
+                        settings = settings,
+                        hardware = snapshot,
+                        isMemoryCritical = { hardwareDetector.isMemoryCritical() },
+                        onDelta = { delta -> trySend(delta) }
+                    )
+                }
+            } catch (ce: CancellationException) {
+                llamaCppRunner.cancelGeneration()
+                throw ce
+            } catch (t: Throwable) {
+                _state.update { it.copy(lastError = t.message ?: "llama.cpp inference error") }
+                if (hardwareDetector.isMemoryCritical()) {
+                    withContext(engineDispatcher) {
+                        mutex.withLock { releaseInternalLocked() }
+                    }
+                }
+                throw t
+            } finally {
+                _state.update { it.copy(isGenerating = false) }
+            }
+            return@channelFlow
+        }
+
+        val activeConv = withContext(engineDispatcher) { conversation }
+            ?: throw IllegalStateException("Conversation could not be initialized.")
 
         try {
             withContext(engineDispatcher) {
@@ -351,12 +483,34 @@ class LiteRtLmInferenceEngine(
         topK: Int = 20
     ): Result<String> = withContext(engineDispatcher) {
         mutex.withLock {
-            val eng = engine
-                ?: return@withContext Result.failure(IllegalStateException("No local model loaded."))
+            if (!_state.value.isReady) {
+                return@withContext Result.failure(IllegalStateException("No local model loaded."))
+            }
             if (hardwareDetector.isMemoryCritical()) {
                 releaseInternalLocked()
                 return@withContext Result.failure(IllegalStateException("Critical memory pressure; model unloaded."))
             }
+
+            if (useLlamaCppRuntime) {
+                val snapshot = hardwareDetector.collectSnapshot()
+                _state.update { it.copy(isGenerating = true, lastError = null) }
+                return@withContext try {
+                    llamaCppRunner.generateBlocking(
+                        prompt = prompt,
+                        systemInstruction = systemInstruction,
+                        temperature = temperature,
+                        topP = topP,
+                        topK = topK,
+                        hardware = snapshot,
+                        isMemoryCritical = { hardwareDetector.isMemoryCritical() }
+                    )
+                } finally {
+                    _state.update { it.copy(isGenerating = false) }
+                }
+            }
+
+            val eng = engine
+                ?: return@withContext Result.failure(IllegalStateException("No local model loaded."))
 
             // CRITICAL: LiteRT-LM Engine only safely owns ONE active Conversation at a time.
             // Closing the interactive chat conversation before creating an isolated agent/generator
@@ -401,6 +555,9 @@ class LiteRtLmInferenceEngine(
     }
 
     fun stopGeneration() {
+        if (useLlamaCppRuntime) {
+            llamaCppRunner.cancelGeneration()
+        }
         scope.launch {
             runCatching { conversation?.cancelProcess() }
             runCatching { activeAgentConversation?.cancelProcess() }
@@ -424,9 +581,14 @@ class LiteRtLmInferenceEngine(
     }
 
     private suspend fun recreateConversationLocked(settings: InferenceSamplerSettings) {
+        currentSettings = settings
+        if (useLlamaCppRuntime) {
+            llamaCppRunner.resetConversation(settings)
+            _state.update { it.copy(conversationEpoch = it.conversationEpoch + 1L) }
+            return
+        }
         runCatching { conversation?.close() }
         conversation = null
-        currentSettings = settings
         val eng = engine ?: return
         conversation = eng.createConversation(
             ConversationConfig(
@@ -443,13 +605,19 @@ class LiteRtLmInferenceEngine(
 
     private suspend fun releaseInternalLocked() {
         _state.update { it.copy(isReady = false, isLoading = false) }
+        if (useLlamaCppRuntime) {
+            llamaCppRunner.cancelGeneration()
+        }
         var attempts = 0
         while (_state.value.isGenerating && attempts < 20) {
             runCatching { conversation?.cancelProcess() }
             runCatching { activeAgentConversation?.cancelProcess() }
+            if (useLlamaCppRuntime) llamaCppRunner.cancelGeneration()
             delay(100)
             attempts++
         }
+        llamaCppRunner.unload()
+        useLlamaCppRuntime = false
         runCatching { activeAgentConversation?.close() }
         activeAgentConversation = null
         runCatching { conversation?.close() }

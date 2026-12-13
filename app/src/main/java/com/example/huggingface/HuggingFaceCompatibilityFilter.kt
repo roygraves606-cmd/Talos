@@ -7,9 +7,8 @@ import com.example.hardware.RuntimeFormatSupport
 import java.util.Locale
 
 /**
- * Inspects Hugging Face repository metadata and files to strictly distinguish
- * directly runnable LiteRT-LM (.litertlm) models from raw safetensors/GGUF repos
- * that require workstation conversion before running on-device.
+ * Inspects Hugging Face repository metadata and files to select directly runnable
+ * LiteRT-LM (.litertlm) or llama.cpp fallback (.gguf) weights and evaluate physical RAM fit.
  */
 class HuggingFaceCompatibilityFilter(
     private val compatibilityManager: ModelCompatibilityManager
@@ -21,68 +20,84 @@ class HuggingFaceCompatibilityFilter(
         downloadedRepoIds: Set<String> = emptySet(),
         readmeExcerpt: String? = null
     ): HfDiscoveredModel {
-        val repoFiles = dto.siblings.map { sibling ->
-            val name = sibling.rfilename
-            val lower = name.lowercase(Locale.US)
-            val size = sibling.lfs?.size ?: sibling.size ?: 0L
-            val sha = sibling.lfs?.sha256
-            val isWebOrNpu = lower.contains("-web") ||
-                lower.contains("tensor_g") ||
-                lower.contains("mediatek") ||
-                lower.contains("qualcomm_npu") ||
-                lower.contains(".qnn.")
-            val isLiteRtLm = lower.endsWith(".litertlm") && !isWebOrNpu
-            val formatLabel = when {
-                lower.endsWith(".litertlm") && isWebOrNpu -> "LiteRT-LM (Web/SoC-Specific)"
-                lower.endsWith(".litertlm") -> "LiteRT-LM Bundle"
-                lower.endsWith(".task") -> "MediaPipe Task"
-                lower.endsWith(".gguf") -> "GGUF"
-                lower.endsWith(".safetensors") -> "Safetensors"
-                lower.endsWith(".bin") -> "PyTorch Bin"
-                else -> "Config / Asset"
+        val repoFiles = dto.siblings
+            .filter { it.rfilename.isNotBlank() }
+            .map { sibling ->
+                val name = sibling.rfilename
+                val lower = name.lowercase(Locale.US)
+                val size = sibling.lfs?.size ?: sibling.size ?: 0L
+                val sha = sibling.lfs?.sha256
+                val isWebOrNpu = lower.contains("-web") ||
+                    lower.contains("tensor_g") ||
+                    lower.contains("mediatek") ||
+                    lower.contains("qualcomm_npu") ||
+                    lower.contains(".qnn.")
+                val isLiteRtLm = lower.endsWith(".litertlm") && !isWebOrNpu
+                val isRunnableGguf = lower.endsWith(".gguf") &&
+                    !lower.contains("mmproj") &&
+                    !lower.contains("imatrix")
+                val formatLabel = when {
+                    lower.endsWith(".litertlm") && isWebOrNpu -> "LiteRT-LM (Web/SoC-Specific)"
+                    lower.endsWith(".litertlm") -> "LiteRT-LM Bundle"
+                    lower.endsWith(".task") -> "MediaPipe Task"
+                    lower.endsWith(".gguf") -> "GGUF (llama.cpp)"
+                    lower.endsWith(".safetensors") -> "Safetensors"
+                    lower.endsWith(".bin") -> "PyTorch Bin"
+                    else -> "Config / Asset"
+                }
+                HfRepoFile(
+                    fileName = name,
+                    sizeBytes = size,
+                    sha256 = sha,
+                    isRunnableLiteRtLm = isLiteRtLm,
+                    isWebOrNpuSpecific = isWebOrNpu,
+                    formatLabel = formatLabel,
+                    isRunnableGguf = isRunnableGguf
+                )
             }
-            HfRepoFile(
-                fileName = name,
-                sizeBytes = size,
-                sha256 = sha,
-                isRunnableLiteRtLm = isLiteRtLm,
-                isWebOrNpuSpecific = isWebOrNpu,
-                formatLabel = formatLabel
-            )
-        }
 
         val runnableLiteRtFiles = repoFiles
             .filter { it.isRunnableLiteRtLm }
             .sortedBy { it.sizeBytes.takeIf { s -> s > 0 } ?: Long.MAX_VALUE }
 
-        val selectedFile = runnableLiteRtFiles.firstOrNull()
+        val runnableGgufFiles = repoFiles
+            .filter { it.isRunnableGguf }
+            .sortedWith(
+                compareBy<HfRepoFile> { ggufMobilePriority(it.fileName) }
+                    .thenBy { it.sizeBytes.takeIf { s -> s > 0 } ?: Long.MAX_VALUE }
+            )
+
+        val selectedLiteRt = runnableLiteRtFiles.firstOrNull()
+        val selectedGguf = runnableGgufFiles.firstOrNull()
+        val selectedFile = selectedLiteRt ?: selectedGguf
         val hasTask = repoFiles.any { it.fileName.endsWith(".task", ignoreCase = true) }
-        val hasGguf = repoFiles.any { it.fileName.endsWith(".gguf", ignoreCase = true) }
+        val hasGguf = runnableGgufFiles.isNotEmpty() || repoFiles.any { it.fileName.endsWith(".gguf", ignoreCase = true) }
         val hasSafetensors = repoFiles.any { it.fileName.endsWith(".safetensors", ignoreCase = true) }
 
         val runtimeFormat = when {
-            selectedFile != null -> RuntimeFormatSupport.LITERT_LM
+            selectedLiteRt != null -> RuntimeFormatSupport.LITERT_LM
+            selectedGguf != null || hasGguf -> RuntimeFormatSupport.GGUF
             hasTask -> RuntimeFormatSupport.MEDIAPIPE_TASK
-            hasGguf -> RuntimeFormatSupport.GGUF
             hasSafetensors -> RuntimeFormatSupport.SAFETENSORS
             dto.tags.any { it.contains("litert", ignoreCase = true) } && repoFiles.isEmpty() ->
                 RuntimeFormatSupport.LITERT_LM
+            dto.tags.any { it.contains("gguf", ignoreCase = true) } && repoFiles.isEmpty() ->
+                RuntimeFormatSupport.GGUF
             else -> RuntimeFormatSupport.UNSUPPORTED
         }
 
-        val requiresConversion = !runtimeFormat.directlyRunnableOnLiteRtLm
-        val conversionExplanation = if (requiresConversion) {
-            when (runtimeFormat) {
-                RuntimeFormatSupport.GGUF ->
-                    "This repository contains GGUF weights. LiteRT-LM executes .litertlm bundles only; GGUF cannot be converted on-phone. Export from original PyTorch/Safetensors on a workstation with litert-torch + ai-edge-quantizer + litert_lm_builder."
-                RuntimeFormatSupport.SAFETENSORS ->
-                    "This repository contains raw Safetensors weights without a .litertlm bundle. Convert on a workstation using litert-torch, ai-edge-quantizer, and litert_lm_builder."
-                RuntimeFormatSupport.MEDIAPIPE_TASK ->
-                    "Contains a legacy .task bundle rather than a .litertlm archive. Provide or convert to a .litertlm file for LiteRT-LM."
-                else ->
-                    "No compatible .litertlm execution asset found in repository files."
-            }
-        } else null
+        val requiresConversion = !runtimeFormat.directlyRunnableOnDevice
+        val conversionExplanation = when {
+            runtimeFormat == RuntimeFormatSupport.GGUF ->
+                "Runs via on-device llama.cpp fallback engine."
+            requiresConversion && runtimeFormat == RuntimeFormatSupport.SAFETENSORS ->
+                "Raw Safetensors weights cannot execute directly on-device; choose a .litertlm or .gguf repo."
+            requiresConversion && runtimeFormat == RuntimeFormatSupport.MEDIAPIPE_TASK ->
+                "Legacy .task archive; prefer .litertlm or .gguf for full runtime support."
+            requiresConversion ->
+                "No compatible .litertlm or .gguf execution asset found in repository files."
+            else -> null
+        }
 
         val paramsBillions = inferParameterBillions(dto, selectedFile)
         val quantization = inferQuantization(dto, selectedFile)
@@ -96,16 +111,18 @@ class HuggingFaceCompatibilityFilter(
             else -> false
         }
 
+        // Use the single selected runtime artifact's size — never sum multiple quant variants in a repo.
         val weightSize = selectedFile?.sizeBytes?.takeIf { it > 0L }
-            ?: repoFiles.filter {
-                it.fileName.endsWith(".litertlm", true) ||
-                    it.fileName.endsWith(".gguf", true) ||
-                    it.fileName.endsWith(".safetensors", true)
-            }.sumOf { it.sizeBytes }
+            ?: repoFiles.filter { it.fileName.endsWith(".safetensors", true) }
+                .sumOf { it.sizeBytes }
+                .takeIf { it > 0L }
+            ?: 0L
 
-        val supportsGpu = selectedFile?.let {
+        val supportsGpu = selectedLiteRt?.let {
             !it.fileName.contains("cpu_only", ignoreCase = true)
         } ?: false
+
+        val evalContext = (contextLength ?: 4096).coerceIn(1024, 4096)
 
         val spec = ModelSpecForCompatibility(
             modelId = dto.id,
@@ -114,7 +131,7 @@ class HuggingFaceCompatibilityFilter(
             parameterBillions = paramsBillions,
             quantization = quantization,
             weightSizeBytes = weightSize,
-            contextLength = contextLength ?: 4096,
+            contextLength = evalContext,
             runtimeFormat = runtimeFormat,
             primaryArtifactName = selectedFile?.fileName,
             requiresConversion = requiresConversion,
@@ -125,7 +142,7 @@ class HuggingFaceCompatibilityFilter(
         val compat = compatibilityManager.evaluate(
             model = spec,
             hardware = hardware,
-            targetContextLength = (contextLength ?: 4096).coerceIn(1024, 8192),
+            targetContextLength = evalContext,
             alreadyDownloaded = downloadedRepoIds.contains(dto.id)
         )
 
@@ -188,19 +205,36 @@ class HuggingFaceCompatibilityFilter(
         }
     }
 
+    private fun ggufMobilePriority(fileName: String): Int {
+        val lower = fileName.lowercase(Locale.US)
+        return when {
+            lower.contains("q4_k_m") -> 0
+            lower.contains("q4_0") -> 1
+            lower.contains("iq4_xs") || lower.contains("q4_k_s") -> 2
+            lower.contains("q5_k_m") || lower.contains("q5_0") -> 3
+            lower.contains("q3_k_m") -> 4
+            lower.contains("q8_0") -> 5
+            else -> 6
+        }
+    }
+
     private fun inferParameterBillions(dto: HfModelSummaryDto, selectedFile: HfRepoFile?): Double {
+        val primaryText = "${dto.id} ${selectedFile?.fileName.orEmpty()}"
+        val bRegex = Regex("""(\d+(?:\.\d+)?)\s*[bB]\b""")
+        bRegex.find(primaryText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it }
+
+        val eRegex = Regex("""[eE](\d+(?:\.\d+)?)[bB]\b""")
+        eRegex.find(primaryText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it }
+
+        val mRegex = Regex("""(\d+(?:\.\d+)?)\s*[mM]\b""")
+        mRegex.find(primaryText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it / 1000.0 }
+
         dto.safetensors?.total?.let { total ->
             if (total > 0L) return total / 1_000_000_000.0
         }
-        val text = "${dto.id} ${selectedFile?.fileName.orEmpty()} ${dto.tags.joinToString(" ")}"
-        val bRegex = Regex("""(\d+(?:\.\d+)?)\s*[bB]\b""")
-        bRegex.find(text)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it }
 
-        val eRegex = Regex("""[eE](\d+(?:\.\d+)?)[bB]\b""")
-        eRegex.find(text)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it }
-
-        val mRegex = Regex("""(\d+(?:\.\d+)?)\s*[mM]\b""")
-        mRegex.find(text)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it / 1000.0 }
+        val tagText = dto.tags.joinToString(" ")
+        bRegex.find(tagText)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it }
 
         val sizeBytes = selectedFile?.sizeBytes ?: 0L
         return if (sizeBytes > 0L) {
@@ -212,6 +246,10 @@ class HuggingFaceCompatibilityFilter(
         val hay = "${selectedFile?.fileName.orEmpty()} ${dto.id} ${dto.tags.joinToString(" ")}".lowercase(Locale.US)
         return when {
             hay.contains("q4_k_m") -> "Q4_K_M"
+            hay.contains("q4_k_s") -> "Q4_K_S"
+            hay.contains("q4_0") -> "Q4_0"
+            hay.contains("q5_k_m") -> "Q5_K_M"
+            hay.contains("q8_0") -> "Q8_0"
             hay.contains("int4") || hay.contains("q4") || hay.contains("wi4") -> "INT4 / Q4"
             hay.contains("int8") || hay.contains("q8") -> "INT8 / Q8"
             hay.contains("fp16") || hay.contains("f16") -> "FP16"

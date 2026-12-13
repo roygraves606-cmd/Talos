@@ -14,9 +14,16 @@ import com.example.hardware.CompatibilityTier
 import com.example.hardware.DeviceHardwareDetector
 import com.example.hardware.ModelCompatibilityManager
 import com.example.security.KeystoreCryptoManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
 
@@ -53,44 +60,87 @@ class ModelDownloadManager(
             val downloadedIds = database.downloadedModelDao().getAllOnce().map { it.repoId }.toSet()
 
             val effectiveSearch = query.query.trim().ifBlank { null }
-            val dtos = if (effectiveSearch == null && query.liteRtLmOnly) {
-                // Default curated discovery: query litert-community + general text-generation LiteRT models
-                val community = runCatching {
-                    hfApi.service.searchModels(
-                        author = "litert-community",
-                        limit = 25,
-                        full = true,
-                        authHeader = authHeader
-                    )
-                }.getOrDefault(emptyList())
-                val tagged = runCatching {
-                    hfApi.service.searchModels(
-                        search = "litertlm",
-                        limit = 25,
-                        full = true,
-                        authHeader = authHeader
-                    )
-                }.getOrDefault(emptyList())
-                (community + tagged).distinctBy { it.id }
+            val dtos = if (effectiveSearch == null) {
+                // Curated discovery: LiteRT-LM community bundles + mobile GGUF models runnable via llama.cpp
+                coroutineScope {
+                    val communityDeferred = async {
+                        runCatching {
+                            hfApi.service.searchModels(
+                                author = "litert-community",
+                                limit = 16,
+                                full = true,
+                                authHeader = authHeader
+                            )
+                        }.getOrDefault(emptyList())
+                    }
+                    val taggedDeferred = async {
+                        runCatching {
+                            hfApi.service.searchModels(
+                                search = "litertlm",
+                                limit = 14,
+                                full = true,
+                                authHeader = authHeader
+                            )
+                        }.getOrDefault(emptyList())
+                    }
+                    val ggufDeferred = if (!query.liteRtLmOnly) {
+                        async {
+                            runCatching {
+                                hfApi.service.searchModels(
+                                    search = "GGUF 1B",
+                                    pipelineTag = "text-generation",
+                                    limit = 14,
+                                    full = true,
+                                    authHeader = authHeader
+                                )
+                            }.getOrDefault(emptyList())
+                        }
+                    } else null
+
+                    val combined = communityDeferred.await() +
+                        taggedDeferred.await() +
+                        (ggufDeferred?.await() ?: emptyList())
+                    combined
+                        .filter { it.id.isNotBlank() }
+                        .distinctBy { it.id }
+                }
             } else {
                 hfApi.service.searchModels(
                     search = effectiveSearch,
                     pipelineTag = query.taskFilter.takeIf { it.isNotBlank() },
-                    limit = 35,
+                    limit = 30,
                     full = true,
                     authHeader = authHeader
                 )
+                    .filter { it.id.isNotBlank() }
+                    .distinctBy { it.id }
             }
 
-            // Enrich top results with full siblings metadata if missing from search response
-            val enriched = dtos.take(20).map { dto ->
-                val fullDto = if (dto.siblings.isEmpty()) {
-                    runCatching { hfApi.service.getModelDetails(dto.id, authHeader) }.getOrDefault(dto)
-                } else dto
-                filter.analyzeModel(fullDto, hardware, downloadedIds)
-            }.filter { filter.matchesFilter(it, query) }
+            // Enrich top results concurrently (max 4 in flight, 4s timeout per repo) without stalling UI
+            val semaphore = Semaphore(4)
+            val enriched = coroutineScope {
+                dtos.take(18).map { dto ->
+                    async {
+                        runCatching {
+                            val fullDto = if (dto.siblings.isEmpty()) {
+                                semaphore.withPermit {
+                                    withTimeoutOrNull(4500L) {
+                                        runCatching { hfApi.service.getModelDetails(dto.id, authHeader) }.getOrNull()
+                                    }
+                                } ?: dto
+                            } else dto
+                            filter.analyzeModel(fullDto, hardware, downloadedIds)
+                        }.getOrNull()
+                    }
+                }.awaitAll()
+            }
+                .filterNotNull()
+                .filter { filter.matchesFilter(it, query) }
+                .distinctBy { it.repoId }
 
             Result.success(enriched)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -109,6 +159,8 @@ class ModelDownloadManager(
                 val hardware = hardwareDetector.collectSnapshot(modelsDir)
                 val downloadedIds = database.downloadedModelDao().getAllOnce().map { it.repoId }.toSet()
                 Result.success(filter.analyzeModel(dto, hardware, downloadedIds, readme))
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -122,13 +174,13 @@ class ModelDownloadManager(
             val artifact = model.selectedRuntimeFile
                 ?: return@withContext Result.failure(
                     IllegalStateException(
-                        model.conversionExplanation ?: "No compatible .litertlm file available in this repository."
+                        model.conversionExplanation ?: "No compatible .litertlm or .gguf file available in this repository."
                     )
                 )
 
             val hardware = hardwareDetector.collectSnapshot(modelsDir)
             val report = compatibilityManager.evaluate(model.spec, hardware)
-            if (report.tier == CompatibilityTier.RED || !report.canDownload) {
+            if (!report.canDownload) {
                 return@withContext Result.failure(
                     IllegalStateException(report.reasons.joinToString(" "))
                 )
@@ -229,6 +281,8 @@ class ModelDownloadManager(
             if (offlineMode) {
                 return@withContext Result.failure(IllegalStateException("Offline Mode is enabled."))
             }
+            val isGguf = history.fileName.endsWith(".gguf", ignoreCase = true)
+            val inferredQuant = if (isGguf) "GGUF" else "INT4"
             val input = Data.Builder()
                 .putString(ModelDownloadWorker.KEY_DOWNLOAD_ID, history.id)
                 .putString(ModelDownloadWorker.KEY_REPO_ID, history.repoId)
@@ -238,6 +292,8 @@ class ModelDownloadManager(
                 .putString(ModelDownloadWorker.KEY_EXPECTED_SHA256, history.sha256Expected)
                 .putLong(ModelDownloadWorker.KEY_EXPECTED_BYTES, history.totalBytes)
                 .putString(ModelDownloadWorker.KEY_DISPLAY_NAME, history.repoId.substringAfterLast('/'))
+                .putString(ModelDownloadWorker.KEY_QUANTIZATION, inferredQuant)
+                .putBoolean(ModelDownloadWorker.KEY_SUPPORTS_GPU, !isGguf)
                 .build()
 
             val request = OneTimeWorkRequestBuilder<ModelDownloadWorker>()

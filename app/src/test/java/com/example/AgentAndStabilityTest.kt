@@ -4,10 +4,13 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.agent.AgentActionParser
 import com.example.agent.AgentDecision
+import com.example.huggingface.ModelDownloadWorker
 import com.example.inference.LiteRtLmInferenceEngine
+import com.example.inference.LlamaCppRunner
 import com.example.service.LocalInferenceService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -97,6 +100,38 @@ class AgentAndStabilityTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `llama cpp runner detects gguf magic headers and sibling fallback models`() {
+        val dir = Files.createTempDirectory("gguf_fallback_test").toFile()
+        try {
+            val nonGguf = File(dir, "model.litertlm").apply {
+                writeBytes(ByteArray(1024) { 0x11 })
+            }
+            assertFalse(LlamaCppRunner.hasGgufMagicHeader(nonGguf))
+            assertNull(LlamaCppRunner.findFallbackGgufFile(nonGguf))
+
+            val validGguf = File(dir, "model-q4_k_m.gguf").apply {
+                outputStream().use { out ->
+                    out.write(byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte()))
+                    val payload = ByteArray(64 * 1024) { 0x22 }
+                    repeat(20) { out.write(payload) } // > 1 MB
+                }
+            }
+            assertTrue(LlamaCppRunner.hasGgufMagicHeader(validGguf))
+            assertTrue(LlamaCppRunner.isGgufCandidate(validGguf))
+            assertEquals(validGguf.absolutePath, LlamaCppRunner.findFallbackGgufFile(nonGguf)?.absolutePath)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `concurrent download workers receive distinct foreground notification ids`() {
+        val id1 = ModelDownloadWorker.notificationIdFor("org/model-a__a.litertlm")
+        val id2 = ModelDownloadWorker.notificationIdFor("org/model-b__b.gguf")
+        assertNotEquals(id1, id2)
     }
 
     @Test

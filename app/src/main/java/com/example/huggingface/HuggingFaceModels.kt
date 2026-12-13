@@ -60,7 +60,8 @@ data class HfRepoFile(
     val sha256: String?,
     val isRunnableLiteRtLm: Boolean,
     val isWebOrNpuSpecific: Boolean,
-    val formatLabel: String
+    val formatLabel: String,
+    val isRunnableGguf: Boolean = false
 )
 
 data class HfDiscoveredModel(
@@ -93,7 +94,7 @@ data class ModelSearchQuery(
     val quantizationFilter: String = "",
     val taskFilter: String = "",
     val licenseFilter: String = "",
-    val liteRtLmOnly: Boolean = true
+    val liteRtLmOnly: Boolean = false
 )
 
 enum class ParamSizeFilter(val label: String) {

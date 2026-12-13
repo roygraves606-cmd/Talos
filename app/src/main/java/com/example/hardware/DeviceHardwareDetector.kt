@@ -63,7 +63,8 @@ data class DeviceHardwareSnapshot(
 enum class InferenceBackendCapability(val label: String) {
     CPU("CPU (XNNPACK / ARM64)"),
     GPU("GPU (OpenCL / LiteRT)"),
-    NPU_HINT("NPU / NNAPI Delegate")
+    NPU_HINT("NPU / NNAPI Delegate"),
+    LLAMA_CPP("llama.cpp (CPU Fallback / GGUF)")
 }
 
 enum class ThermalCondition(val label: String, val isThrottlingRisk: Boolean) {

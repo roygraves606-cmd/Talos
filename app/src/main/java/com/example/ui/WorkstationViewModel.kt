@@ -235,6 +235,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun evaluateDownloadedCompatibility(model: DownloadedModelEntity): CompatibilityReport {
+        val isGguf = model.fileName.endsWith(".gguf", ignoreCase = true)
         val spec = com.example.hardware.ModelSpecForCompatibility(
             modelId = model.repoId,
             displayName = model.displayName,
@@ -243,32 +244,54 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             quantization = model.quantization,
             weightSizeBytes = model.fileSizeBytes,
             contextLength = preferences.value.defaultContextLength,
-            runtimeFormat = com.example.hardware.RuntimeFormatSupport.LITERT_LM,
+            runtimeFormat = if (isGguf) {
+                com.example.hardware.RuntimeFormatSupport.GGUF
+            } else {
+                com.example.hardware.RuntimeFormatSupport.LITERT_LM
+            },
             primaryArtifactName = model.fileName,
             requiresConversion = false,
-            supportsGpuBackend = model.supportsGpu
+            supportsGpuBackend = if (isGguf) false else model.supportsGpu
         )
         return app.compatibilityManager.evaluate(spec, _hardware.value, alreadyDownloaded = true)
     }
 
     // ---- Hugging Face Search & Downloads ----
 
+    private var searchModelsJob: Job? = null
+
     fun updateSearchQuery(transform: (ModelSearchQuery) -> ModelSearchQuery) {
         _modelsUi.update { it.copy(query = transform(it.query)) }
     }
 
     fun searchModels() {
-        viewModelScope.launch {
+        searchModelsJob?.cancel()
+        searchModelsJob = viewModelScope.launch {
             _modelsUi.update { it.copy(isSearching = true, searchError = null) }
-            val res = app.downloadManager.searchHubModels(_modelsUi.value.query, preferences.value.offlineMode)
-            res.fold(
-                onSuccess = { list ->
-                    _modelsUi.update { it.copy(isSearching = false, results = list) }
-                },
-                onFailure = { err ->
-                    _modelsUi.update { it.copy(isSearching = false, searchError = err.message ?: "Search failed") }
+            try {
+                val res = app.downloadManager.searchHubModels(_modelsUi.value.query, preferences.value.offlineMode)
+                res.fold(
+                    onSuccess = { list ->
+                        _modelsUi.update {
+                            it.copy(
+                                isSearching = false,
+                                results = list.distinctBy { m -> m.repoId }
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _modelsUi.update {
+                            it.copy(isSearching = false, searchError = err.message ?: "Search failed")
+                        }
+                    }
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _modelsUi.update {
+                    it.copy(isSearching = false, searchError = t.message ?: "Search interrupted")
                 }
-            )
+            }
         }
     }
 
@@ -872,7 +895,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     _characterStudio.update {
                         it.copy(
                             isGeneratingAi = false,
-                            aiGenerateError = "No downloaded local .litertlm model found. Download a model in Models first."
+                            aiGenerateError = "No downloaded local .litertlm or .gguf model found. Download a model in Models first."
                         )
                     }
                     return@launch

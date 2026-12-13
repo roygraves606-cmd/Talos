@@ -244,9 +244,9 @@ fun HeroWorkstationBanner(
                 )
                 Text(
                     text = if (activeModelName != null) {
-                        "LiteRT-LM · ${backendLabel ?: "CPU"} · 100% On-Device"
+                        "${backendLabel ?: "CPU"} · 100% On-Device"
                     } else {
-                        "Minimal offline workstation · Load a .litertlm model or run local MCP tools"
+                        "Minimal offline workstation · Load a .litertlm or .gguf model or run local MCP tools"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
