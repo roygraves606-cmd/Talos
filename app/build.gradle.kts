@@ -152,7 +152,10 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.litertlm.android)
-  implementation(libs.llamacpp.kotlin)
+  implementation(libs.llamacpp.kotlin) {
+    exclude(group = "androidx.appcompat")
+    exclude(group = "com.google.android.material")
+  }
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)

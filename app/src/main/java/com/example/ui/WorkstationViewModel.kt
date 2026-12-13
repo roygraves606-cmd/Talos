@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -95,6 +96,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     private val db = app.database
 
     val preferences: StateFlow<WorkstationPreferences> = app.preferencesRepository.preferencesFlow
+        .catch { emit(WorkstationPreferences()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, WorkstationPreferences())
 
     private val vmExceptionHandler = CoroutineExceptionHandler { _, _ -> }
@@ -103,18 +105,22 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     val hardware: StateFlow<DeviceHardwareSnapshot> = _hardware.asStateFlow()
 
     val downloadedModels: StateFlow<List<DownloadedModelEntity>> = app.downloadManager.downloadedModelsFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val downloadHistory: StateFlow<List<DownloadHistoryEntity>> = app.downloadManager.downloadHistoryFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val inferenceState: StateFlow<InferenceRuntimeState> = app.inferenceEngine.state
     val mcpStatuses: StateFlow<List<McpServerRuntimeStatus>> = app.mcpServerManager.statuses
     val mcpLogs: StateFlow<List<McpServerLogEntity>> = app.mcpServerManager.logsFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val agentState: StateFlow<AgentUiState> = app.agentOrchestrator.state
     val recentAgentTasks: StateFlow<List<AgentTaskEntity>> = app.agentOrchestrator.recentTasksFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val gmailAuthState: StateFlow<GmailAuthState> = app.gmailOAuthManager.authState
@@ -126,9 +132,11 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     val chatUi: StateFlow<ChatUiState> = _chatUi.asStateFlow()
 
     val conversations: StateFlow<List<ConversationEntity>> = db.conversationDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val characters: StateFlow<List<RoleplayCharacterEntity>> = db.characterDao().observeAll()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _characterStudio = MutableStateFlow(CharacterStudioUiState())
@@ -136,19 +144,25 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     val activeConversation: StateFlow<ConversationEntity?> = combine(conversations, _chatUi) { list, chat ->
         list.firstOrNull { it.id == chat.activeConversationId }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    }
+        .catch { emit(null) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val activeChatCharacter: StateFlow<RoleplayCharacterDraft?> = combine(activeConversation, characters) { conv, chars ->
         val cid = conv?.characterId ?: return@combine null
         chars.firstOrNull { it.id == cid }?.toDraft()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    }
+        .catch { emit(null) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val activeMessages: StateFlow<List<ChatMessageEntity>> = _chatUi
         .flatMapLatest { state ->
             val cid = state.activeConversationId
-            if (cid == null) flowOf(emptyList()) else db.conversationDao().observeMessages(cid)
+            if (cid == null) flowOf(emptyList())
+            else db.conversationDao().observeMessages(cid).catch { emit(emptyList()) }
         }
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _workspaceFiles = MutableStateFlow<List<WorkspaceFileInfo>>(emptyList())

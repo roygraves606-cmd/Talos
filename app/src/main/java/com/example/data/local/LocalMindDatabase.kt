@@ -33,6 +33,30 @@ abstract class LocalMindDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: LocalMindDatabase? = null
 
+        private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean {
+            db.query("PRAGMA table_info(`$table`)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                if (nameIdx < 0) return false
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(nameIdx).equals(column, ignoreCase = true)) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            table: String,
+            column: String,
+            definition: String
+        ) {
+            if (!hasColumn(db, table, column)) {
+                db.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` $definition")
+            }
+        }
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -61,16 +85,16 @@ abstract class LocalMindDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
-                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `characterId` INTEGER DEFAULT NULL")
-                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `userPersonaName` TEXT NOT NULL DEFAULT 'User'")
+                addColumnIfMissing(db, "conversations", "characterId", "INTEGER DEFAULT NULL")
+                addColumnIfMissing(db, "conversations", "userPersonaName", "TEXT NOT NULL DEFAULT 'User'")
             }
         }
 
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `roleplay_characters` ADD COLUMN `description` TEXT NOT NULL DEFAULT ''")
-                db.execSQL("ALTER TABLE `roleplay_characters` ADD COLUMN `postHistoryInstructions` TEXT NOT NULL DEFAULT ''")
-                db.execSQL("ALTER TABLE `roleplay_characters` ADD COLUMN `extensionsJson` TEXT NOT NULL DEFAULT '{}'")
+                addColumnIfMissing(db, "roleplay_characters", "description", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "roleplay_characters", "postHistoryInstructions", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "roleplay_characters", "extensionsJson", "TEXT NOT NULL DEFAULT '{}'")
             }
         }
 

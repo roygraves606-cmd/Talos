@@ -4,9 +4,13 @@ import android.content.Context
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.agent.AgentActionParser
 import com.example.agent.AgentDecision
+import com.example.data.local.LocalMindDatabase
 import com.example.hardware.DeviceHardwareDetector
 import com.example.huggingface.ModelDownloadWorker
 import com.example.inference.LiteRtLmInferenceEngine
@@ -59,6 +63,46 @@ class AgentAndStabilityTest {
         assertTrue(snapshot.cpuCores >= 1)
         assertTrue(snapshot.apiLevel > 0)
         assertTrue(snapshot.supportedBackends.isNotEmpty())
+
+        val fullSnapshot = detector.collectSnapshot()
+        assertTrue(fullSnapshot.gpuRenderer.isNotBlank())
+        assertTrue(fullSnapshot.gpuVendor.isNotBlank())
+    }
+
+    @Test
+    fun `room migrations 1 to 2 and 2 to 3 are idempotent when columns already exist`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val callback = object : SupportSQLiteOpenHelper.Callback(1) {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE `conversations` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `modelRepoId` TEXT NOT NULL,
+                        `systemPrompt` TEXT NOT NULL,
+                        `characterId` INTEGER DEFAULT NULL,
+                        `userPersonaName` TEXT NOT NULL DEFAULT 'User',
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+
+            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(null)
+            .callback(callback)
+            .build()
+        FrameworkSQLiteOpenHelperFactory().create(config).use { helper ->
+            val db = helper.writableDatabase
+            LocalMindDatabase.MIGRATION_1_2.migrate(db)
+            LocalMindDatabase.MIGRATION_1_2.migrate(db)
+            LocalMindDatabase.MIGRATION_2_3.migrate(db)
+            LocalMindDatabase.MIGRATION_2_3.migrate(db)
+        }
     }
 
     @Test

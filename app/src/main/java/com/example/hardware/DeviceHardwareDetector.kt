@@ -5,12 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.EGLSurface
-import android.opengl.GLES20
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Debug
@@ -83,11 +77,11 @@ class DeviceHardwareDetector(private val context: Context) {
     @Volatile
     private var cachedGpuInfo: Pair<String, String>? = null
 
-    private val eglLock = Any()
+    private val gpuLock = Any()
 
     /**
-     * Fast, zero-EGL, zero-disk-walk snapshot safe to call on Main Thread during ViewModel init.
-     * Full telemetry (EGL renderer, storage walk, thermal/battery) is loaded immediately on IO.
+     * Fast, zero-disk-walk snapshot safe to call on Main Thread during ViewModel init.
+     * Full telemetry (GPU/sysfs, storage walk, thermal/battery) is loaded on IO.
      */
     fun lightweightInitialSnapshot(): DeviceHardwareSnapshot {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -286,7 +280,7 @@ class DeviceHardwareDetector(private val context: Context) {
 
     private fun getGpuInfo(): Pair<String, String> {
         cachedGpuInfo?.let { return it }
-        synchronized(eglLock) {
+        synchronized(gpuLock) {
             cachedGpuInfo?.let { return it }
             val result = queryGpuSafe()
             cachedGpuInfo = result
@@ -295,60 +289,66 @@ class DeviceHardwareDetector(private val context: Context) {
     }
 
     private fun queryGpuSafe(): Pair<String, String> {
-        // Check sysfs GPU model first (zero EGL side effects) on Qualcomm/Adreno devices
-        val sysfsModel = runCatching {
+        // Check Qualcomm/Adreno sysfs GPU model first
+        val kgslModel = runCatching {
             val file = File("/sys/class/kgsl/kgsl-3d0/gpu_model")
             if (file.exists() && file.canRead()) file.readText().trim().takeIf { it.isNotBlank() } else null
         }.getOrNull()
-        if (!sysfsModel.isNullOrBlank()) {
-            return sysfsModel to (if (sysfsModel.contains("Adreno", ignoreCase = true)) "Qualcomm" else (Build.SOC_MANUFACTURER.takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.isNotBlank() } ?: "Android"))
+        if (!kgslModel.isNullOrBlank()) {
+            val vendor = if (kgslModel.contains("Adreno", ignoreCase = true)) "Qualcomm" else readSocManufacturer()
+            return kgslModel to vendor
         }
 
-        var display: EGLDisplay? = null
-        var context: EGLContext? = null
-        var surface: EGLSurface? = null
-        return try {
-            val noDisplay: EGLDisplay? = EGL14.EGL_NO_DISPLAY
-            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (display == null || display == noDisplay) return "Unknown GPU" to "Unknown"
-            val version = IntArray(2)
-            if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
-                return "Unknown GPU" to "Unknown"
+        // Check Mali / Immortalis sysfs / devfreq hints without touching EGL14 off RenderThread
+        val maliHint = runCatching {
+            listOf(
+                "/sys/devices/platform/mali.0/gpuinfo",
+                "/sys/kernel/gpu/gpu_model"
+            ).firstNotNullOfOrNull { path ->
+                val f = File(path)
+                if (f.exists() && f.canRead()) f.readText().trim().takeIf { it.isNotBlank() } else null
             }
-            val configAttribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-                EGL14.EGL_NONE
-            )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val numConfigs = IntArray(1)
-            EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0)
-            val config = configs[0] ?: return "Unknown GPU" to "Unknown"
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-            context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            val surfAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
-            surface = EGL14.eglCreatePbufferSurface(display, config, surfAttribs, 0)
-            EGL14.eglMakeCurrent(display, surface, surface, context)
-            val renderer = GLES20.glGetString(GLES20.GL_RENDERER) ?: "Unknown GPU"
-            val vendor = GLES20.glGetString(GLES20.GL_VENDOR) ?: "Unknown"
-            renderer to vendor
-        } catch (_: Throwable) {
-            "Software / Restricted" to "Android"
-        } finally {
-            try {
-                val noDisplay: EGLDisplay? = EGL14.EGL_NO_DISPLAY
-                val noSurface: EGLSurface? = EGL14.EGL_NO_SURFACE
-                val noContext: EGLContext? = EGL14.EGL_NO_CONTEXT
-                if (display != null && display != noDisplay) {
-                    EGL14.eglMakeCurrent(display, noSurface, noSurface, noContext)
-                    if (surface != null && surface != noSurface) EGL14.eglDestroySurface(display, surface)
-                    if (context != null && context != noContext) EGL14.eglDestroyContext(display, context)
-                    // Do NOT call EGL14.eglTerminate(EGL_DEFAULT_DISPLAY): Android HWUI/RenderThread
-                    // shares the process-wide default EGL display.
-                }
-            } catch (_: Throwable) {
+        }.getOrNull()
+        if (!maliHint.isNullOrBlank()) {
+            val vendor = when {
+                maliHint.contains("Mali", ignoreCase = true) ||
+                    maliHint.contains("Immortalis", ignoreCase = true) -> "ARM"
+                maliHint.contains("Adreno", ignoreCase = true) -> "Qualcomm"
+                maliHint.contains("Xclipse", ignoreCase = true) -> "Samsung"
+                maliHint.contains("PowerVR", ignoreCase = true) -> "Imagination"
+                else -> readSocManufacturer()
             }
+            return maliHint to vendor
         }
+
+        // Fall back safely to SoC hardware descriptors (never call EGL14 off HWUI RenderThread)
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL.takeIf { it.isNotBlank() && it != Build.UNKNOWN }
+        } else null
+        val socManuf = readSocManufacturer()
+        val hwName = listOfNotNull(
+            socModel,
+            Build.HARDWARE?.takeIf { it.isNotBlank() && it != Build.UNKNOWN },
+            Build.BOARD?.takeIf { it.isNotBlank() && it != Build.UNKNOWN }
+        ).firstOrNull() ?: "Mobile GPU"
+        val inferredGpu = when {
+            socManuf.contains("Qualcomm", ignoreCase = true) ||
+                hwName.contains("qcom", ignoreCase = true) -> "Adreno ($hwName)"
+            socManuf.contains("MediaTek", ignoreCase = true) ||
+                hwName.startsWith("mt", ignoreCase = true) -> "Mali / Immortalis ($hwName)"
+            socManuf.contains("Google", ignoreCase = true) ||
+                socManuf.contains("Samsung", ignoreCase = true) -> "GPU ($hwName)"
+            else -> "Hardware GPU ($hwName)"
+        }
+        return inferredGpu to socManuf
+    }
+
+    private fun readSocManufacturer(): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val manuf = Build.SOC_MANUFACTURER
+            if (!manuf.isNullOrBlank() && manuf != Build.UNKNOWN) return manuf
+        }
+        return Build.MANUFACTURER.orEmpty().ifBlank { "Android" }
     }
 
     private fun calculateDirectorySize(dir: File): Long {
