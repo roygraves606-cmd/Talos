@@ -19,11 +19,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 
 data class McpServerRuntimeStatus(
     val serverId: String,
@@ -35,9 +31,16 @@ data class McpServerRuntimeStatus(
     val tools: List<McpToolDescriptor>
 )
 
+data class McpStartupReport(
+    val readyServerIds: List<String>,
+    val readyTools: List<McpToolDescriptor>,
+    val warnings: List<String>
+)
+
 /**
- * Manages all 9 built-in localhost-only MCP servers, persists enable/disable state
- * and execution logs in Room, and exposes an authentic JSON-RPC 2.0 loopback McpClient.
+ * Manages all built-in local MCP servers using an in-process JSON-RPC 2.0 transport,
+ * persists enable/disable state and execution logs in Room, and isolates per-server
+ * startup failures so one disabled or failing server never blocks the rest.
  */
 class LocalMcpServerManager(
     private val servers: List<LocalMcpServer>,
@@ -45,13 +48,10 @@ class LocalMcpServerManager(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
     private val json = Json { ignoreUnknownKeys = true }
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
 
-    private val endpoints = mutableMapOf<String, LoopbackMcpHttpEndpoint>()
-    private val enabledMap = mutableMapOf<String, Boolean>()
+    private val transports = ConcurrentHashMap<String, InProcessMcpTransport>()
+    private val enabledMap = ConcurrentHashMap<String, Boolean>()
+    private val userOverriddenServers = ConcurrentHashMap.newKeySet<String>()
 
     private val _statuses = MutableStateFlow<List<McpServerRuntimeStatus>>(emptyList())
     val statuses: StateFlow<List<McpServerRuntimeStatus>> = _statuses.asStateFlow()
@@ -61,7 +61,7 @@ class LocalMcpServerManager(
     init {
         servers.forEach { server ->
             enabledMap[server.serverId] = true
-            endpoints[server.serverId] = LoopbackMcpHttpEndpoint(
+            transports[server.serverId] = InProcessMcpTransport(
                 server = server,
                 onLog = { level, msg -> appendLog(server.serverId, level, msg) },
                 dispatchCall = { toolName, args, confirmed ->
@@ -69,23 +69,28 @@ class LocalMcpServerManager(
                 }
             )
         }
+        publishStatuses()
         scope.launch {
             try {
                 val saved = mcpDao.getConfigsOnce().associateBy { it.serverId }
                 servers.forEach { srv ->
                     val cfg = saved[srv.serverId]
+                    val alreadyOverridden = userOverriddenServers.contains(srv.serverId)
                     if (cfg == null) {
+                        val effectiveEnabled = enabledMap[srv.serverId] ?: true
                         mcpDao.upsertConfig(
                             McpServerConfigEntity(
                                 serverId = srv.serverId,
                                 displayName = srv.displayName,
-                                enabled = true,
+                                enabled = effectiveEnabled,
                                 preferredPort = srv.preferredPort,
                                 description = srv.description
                             )
                         )
-                        enabledMap[srv.serverId] = true
-                    } else {
+                        if (!alreadyOverridden) {
+                            enabledMap[srv.serverId] = effectiveEnabled
+                        }
+                    } else if (!alreadyOverridden) {
                         enabledMap[srv.serverId] = cfg.enabled
                     }
                 }
@@ -99,21 +104,22 @@ class LocalMcpServerManager(
     }
 
     suspend fun startServer(serverId: String): Result<String> = withContext(Dispatchers.IO) {
-        val ep = endpoints[serverId]
+        val transport = transports[serverId]
             ?: return@withContext Result.failure(IllegalArgumentException("Unknown MCP server: $serverId"))
         if (enabledMap[serverId] != true) {
             return@withContext Result.failure(
-                IllegalStateException("${serverId} is disabled in MCP Tools settings.")
+                IllegalStateException("$serverId is disabled in MCP Tools settings.")
             )
         }
         return@withContext try {
-            ep.start()
-            val healthy = pingEndpoint(ep)
+            val url = transport.start()
+            val healthy = pingTransport(transport)
             publishStatuses()
             if (healthy) {
-                Result.success(ep.endpointUrl)
+                Result.success(url)
             } else {
-                Result.failure(IllegalStateException("$serverId failed localhost health ping."))
+                appendLog(serverId, "ERROR", "In-process MCP health ping returned unexpected response.")
+                Result.failure(IllegalStateException("$serverId failed in-process health ping."))
             }
         } catch (e: Exception) {
             appendLog(serverId, "ERROR", "Startup failed: ${e.message}")
@@ -122,42 +128,94 @@ class LocalMcpServerManager(
     }
 
     suspend fun stopServer(serverId: String) = withContext(Dispatchers.IO) {
-        endpoints[serverId]?.stop()
+        transports[serverId]?.stop()
         publishStatuses()
     }
 
     suspend fun setServerEnabled(serverId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        userOverriddenServers.add(serverId)
         enabledMap[serverId] = enabled
-        mcpDao.setEnabled(serverId, enabled)
-        if (!enabled) {
-            endpoints[serverId]?.stop()
+        val srv = servers.firstOrNull { it.serverId == serverId }
+        if (srv != null) {
+            mcpDao.upsertConfig(
+                McpServerConfigEntity(
+                    serverId = srv.serverId,
+                    displayName = srv.displayName,
+                    enabled = enabled,
+                    preferredPort = srv.preferredPort,
+                    description = srv.description
+                )
+            )
         } else {
-            runCatching { endpoints[serverId]?.start() }
+            mcpDao.setEnabled(serverId, enabled)
+        }
+        if (!enabled) {
+            transports[serverId]?.stop()
+        } else {
+            runCatching { transports[serverId]?.start() }
         }
         appendLog(serverId, "INFO", if (enabled) "Server enabled" else "Server disabled by user")
         publishStatuses()
     }
 
-    suspend fun startRequiredServers(requiredIds: Set<String>): Result<List<McpToolDescriptor>> =
+    /**
+     * Starts all requested MCP servers with strict failure isolation:
+     * if one server is disabled or throws during startup, we record a warning and
+     * continue starting the remaining servers instead of aborting the agent task.
+     */
+    suspend fun startRequiredServersWithReport(requiredIds: Set<String>): Result<McpStartupReport> =
         withContext(Dispatchers.IO) {
+            val readyIds = mutableListOf<String>()
             val readyTools = mutableListOf<McpToolDescriptor>()
+            val warnings = mutableListOf<String>()
+
             for (id in requiredIds) {
+                val server = servers.firstOrNull { it.serverId == id }
+                if (server == null) {
+                    val warn = "Skipped unknown MCP server '$id'."
+                    warnings += warn
+                    appendLog(id, "WARN", warn)
+                    continue
+                }
                 if (enabledMap[id] != true) {
-                    return@withContext Result.failure(
-                        IllegalStateException("Required local MCP server '$id' is disabled. Enable it in MCP Tools.")
-                    )
+                    val warn = "Skipped disabled MCP server '${server.displayName}' ($id)."
+                    warnings += warn
+                    appendLog(id, "WARN", warn)
+                    continue
                 }
                 val started = startServer(id)
                 if (started.isFailure) {
-                    return@withContext Result.failure(
-                        started.exceptionOrNull() ?: IllegalStateException("Failed to start $id")
-                    )
+                    val reason = started.exceptionOrNull()?.message ?: "Startup error"
+                    val warn = "MCP server '${server.displayName}' unavailable: $reason"
+                    warnings += warn
+                    appendLog(id, "WARN", warn)
+                    continue
                 }
-                val server = servers.first { it.serverId == id }
+                readyIds += id
                 readyTools += server.tools
             }
-            Result.success(readyTools)
+
+            if (readyIds.isEmpty()) {
+                val summary = if (warnings.isNotEmpty()) {
+                    warnings.joinToString(" ")
+                } else {
+                    "No local MCP servers are enabled. Enable at least one server in MCP Tools."
+                }
+                return@withContext Result.failure(IllegalStateException(summary))
+            }
+
+            Result.success(
+                McpStartupReport(
+                    readyServerIds = readyIds,
+                    readyTools = readyTools,
+                    warnings = warnings
+                )
+            )
         }
+
+    suspend fun startRequiredServers(requiredIds: Set<String>): Result<List<McpToolDescriptor>> {
+        return startRequiredServersWithReport(requiredIds).map { it.readyTools }
+    }
 
     suspend fun callToolViaLoopbackMcp(
         toolName: String,
@@ -170,12 +228,15 @@ class LocalMcpServerManager(
         if (enabledMap[server.serverId] != true) {
             return@withContext McpToolCallResult(false, "Server '${server.displayName}' is disabled.")
         }
-        val ep = endpoints[server.serverId]
-            ?: return@withContext McpToolCallResult(false, "Endpoint missing for ${server.serverId}.")
-        if (!ep.isRunning) {
+        val transport = transports[server.serverId]
+            ?: return@withContext McpToolCallResult(false, "Transport missing for ${server.serverId}.")
+        if (!transport.isRunning) {
             val startRes = startServer(server.serverId)
             if (startRes.isFailure) {
-                return@withContext McpToolCallResult(false, "Could not start ${server.displayName}: ${startRes.exceptionOrNull()?.message}")
+                return@withContext McpToolCallResult(
+                    false,
+                    "Could not start ${server.displayName}: ${startRes.exceptionOrNull()?.message}"
+                )
             }
         }
 
@@ -193,25 +254,22 @@ class LocalMcpServerManager(
         }.toString()
 
         return@withContext try {
-            val req = Request.Builder()
-                .url(ep.endpointUrl)
-                .addHeader("X-LocalMind-MCP-Token", ep.authToken())
-                .post(rpcPayload.toRequestBody("application/json".toMediaType()))
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                val obj = json.parseToJsonElement(raw) as JsonObject
-                val resultObj = obj["result"] as? JsonObject
-                    ?: return@withContext McpToolCallResult(false, "Invalid MCP RPC response: $raw")
-                val success = (resultObj["success"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
-                val isError = (resultObj["isError"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: !success
-                val output = (resultObj["output"] as? JsonPrimitive)?.content.orEmpty()
-                val confirmPrompt = (resultObj["requiresConfirmationPrompt"] as? JsonPrimitive)?.content
-                McpToolCallResult(success, output, isError, confirmPrompt)
-            }
+            val raw = transport.handleJsonRpc(transport.authToken(), rpcPayload)
+            val obj = json.parseToJsonElement(raw) as JsonObject
+            val resultObj = obj["result"] as? JsonObject
+                ?: run {
+                    val errMsg = ((obj["error"] as? JsonObject)?.get("message") as? JsonPrimitive)?.content
+                        ?: "Invalid MCP RPC response: $raw"
+                    return@withContext McpToolCallResult(false, errMsg)
+                }
+            val success = (resultObj["success"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
+            val isError = (resultObj["isError"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: !success
+            val output = (resultObj["output"] as? JsonPrimitive)?.content.orEmpty()
+            val confirmPrompt = (resultObj["requiresConfirmationPrompt"] as? JsonPrimitive)?.content
+            McpToolCallResult(success, output, isError, confirmPrompt)
         } catch (e: Exception) {
-            appendLog(server.serverId, "ERROR", "RPC call failed ($toolName): ${e.message}")
-            McpToolCallResult(false, "Localhost MCP call failed: ${e.message}")
+            appendLog(server.serverId, "ERROR", "In-process MCP call failed ($toolName): ${e.message}")
+            McpToolCallResult(false, "Local MCP call failed: ${e.message}")
         }
     }
 
@@ -219,14 +277,15 @@ class LocalMcpServerManager(
 
     suspend fun clearLogs() = withContext(Dispatchers.IO) { mcpDao.clearLogs() }
 
-    private fun pingEndpoint(ep: LoopbackMcpHttpEndpoint): Boolean {
+    private suspend fun pingTransport(transport: InProcessMcpTransport): Boolean {
         return try {
-            val req = Request.Builder()
-                .url(ep.endpointUrl)
-                .addHeader("X-LocalMind-MCP-Token", ep.authToken())
-                .post("""{"jsonrpc":"2.0","id":1,"method":"ping"}""".toRequestBody("application/json".toMediaType()))
-                .build()
-            httpClient.newCall(req).execute().use { it.isSuccessful }
+            val raw = transport.handleJsonRpc(
+                token = transport.authToken(),
+                body = """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
+            )
+            val obj = json.parseToJsonElement(raw) as JsonObject
+            val res = obj["result"] as? JsonObject
+            (res?.get("status") as? JsonPrimitive)?.content == "ok"
         } catch (_: Exception) {
             false
         }
@@ -234,27 +293,29 @@ class LocalMcpServerManager(
 
     private fun appendLog(serverId: String, level: String, message: String) {
         scope.launch {
-            mcpDao.insertLog(McpServerLogEntity(serverId = serverId, level = level, message = message))
+            runCatching {
+                mcpDao.insertLog(McpServerLogEntity(serverId = serverId, level = level, message = message))
+            }
         }
     }
 
     private fun publishStatuses() {
         _statuses.value = servers.map { srv ->
-            val ep = endpoints[srv.serverId]
+            val transport = transports[srv.serverId]
             McpServerRuntimeStatus(
                 serverId = srv.serverId,
                 displayName = srv.displayName,
                 description = srv.description,
                 enabled = enabledMap[srv.serverId] ?: true,
-                isRunning = ep?.isRunning ?: false,
-                endpointUrl = ep?.endpointUrl ?: "stopped",
+                isRunning = transport?.isRunning ?: false,
+                endpointUrl = transport?.endpointUrl ?: "stopped",
                 tools = srv.tools
             )
         }
     }
 
     fun stopAll() {
-        endpoints.values.forEach { it.stop() }
+        transports.values.forEach { it.stop() }
         publishStatuses()
     }
 }

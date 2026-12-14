@@ -33,7 +33,7 @@ data class WorkstationPreferences(
     val defaultTemperature: Double = 0.7,
     val defaultTopP: Double = 0.95,
     val defaultTopK: Int = 40,
-    val defaultContextLength: Int = 4096,
+    val defaultContextLength: Int = 2048,
     val maxAgentIterations: Int = 8,
     val requireCodeRunConfirmation: Boolean = true,
     val requireFileDeleteConfirmation: Boolean = true,
@@ -56,10 +56,10 @@ class PreferencesRepository(private val context: Context) {
             WorkstationPreferences(
                 themeMode = theme,
                 offlineMode = prefs[KEY_OFFLINE_MODE] ?: false,
-                defaultTemperature = prefs[KEY_TEMPERATURE] ?: 0.7,
-                defaultTopP = prefs[KEY_TOP_P] ?: 0.95,
-                defaultTopK = prefs[KEY_TOP_K] ?: 40,
-                defaultContextLength = prefs[KEY_CONTEXT_LEN] ?: 4096,
+                defaultTemperature = (prefs[KEY_TEMPERATURE] ?: 0.7).coerceIn(0.0, 1.5),
+                defaultTopP = (prefs[KEY_TOP_P] ?: 0.95).coerceIn(0.05, 1.0),
+                defaultTopK = (prefs[KEY_TOP_K] ?: 40).coerceIn(1, 100),
+                defaultContextLength = (prefs[KEY_CONTEXT_LEN] ?: 2048).coerceIn(512, 8192),
                 maxAgentIterations = prefs[KEY_MAX_AGENT_ITERS] ?: 8,
                 requireCodeRunConfirmation = prefs[KEY_REQ_CODE_CONFIRM] ?: true,
                 requireFileDeleteConfirmation = prefs[KEY_REQ_DELETE_CONFIRM] ?: true,
@@ -78,10 +78,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setSamplerConfig(temperature: Double, topP: Double, topK: Int, contextLength: Int) {
         context.dataStore.edit {
-            it[KEY_TEMPERATURE] = temperature.coerceIn(0.0, 2.0)
+            it[KEY_TEMPERATURE] = temperature.coerceIn(0.0, 1.5)
             it[KEY_TOP_P] = topP.coerceIn(0.05, 1.0)
             it[KEY_TOP_K] = topK.coerceIn(1, 100)
-            it[KEY_CONTEXT_LEN] = contextLength.coerceIn(512, 32768)
+            it[KEY_CONTEXT_LEN] = contextLength.coerceIn(512, 8192)
         }
     }
 

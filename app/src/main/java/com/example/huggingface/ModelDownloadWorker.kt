@@ -15,12 +15,16 @@ import com.example.R
 import com.example.data.local.DownloadHistoryEntity
 import com.example.data.local.DownloadedModelEntity
 import com.example.data.local.LocalMindDatabase
+import com.example.hardware.ModelCompatibilityManager
+import com.example.inference.DetectedModelFormat
+import com.example.inference.ModelHeaderDetector
 import com.example.security.KeystoreCryptoManager
 import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -49,7 +53,7 @@ class ModelDownloadWorker(
         val expectedBytes = inputData.getLong(KEY_EXPECTED_BYTES, 0L)
         val displayName = inputData.getString(KEY_DISPLAY_NAME) ?: repoId
         val architecture = inputData.getString(KEY_ARCHITECTURE) ?: "Transformer"
-        val paramBillions = inputData.getDouble(KEY_PARAM_BILLIONS, 1.0)
+        val paramBillions = inputData.getDouble(KEY_PARAM_BILLIONS, 0.0)
         val quantization = inputData.getString(KEY_QUANTIZATION) ?: "INT4"
         val license = inputData.getString(KEY_LICENSE) ?: "Unknown"
         val contextLength = inputData.getInt(KEY_CONTEXT_LENGTH, 4096)
@@ -149,7 +153,9 @@ class ModelDownloadWorker(
             .build()
 
         val reqBuilder = Request.Builder().url(downloadUrl)
-        if (!hfToken.isNullOrBlank()) {
+        val urlHost = runCatching { URI(downloadUrl).host?.lowercase() }.getOrNull().orEmpty()
+        val isHuggingFaceHost = urlHost == "huggingface.co" || urlHost.endsWith(".huggingface.co")
+        if (isHuggingFaceHost && !hfToken.isNullOrBlank()) {
             reqBuilder.addHeader("Authorization", "Bearer $hfToken")
         }
         if (existingBytes > 0L) {
@@ -157,10 +163,26 @@ class ModelDownloadWorker(
         }
 
         return try {
-            client.newCall(reqBuilder.build()).execute().use { response ->
+            var activeResponse = client.newCall(reqBuilder.build()).execute()
+            if (activeResponse.code == 401 && !isHuggingFaceHost) {
+                val challenge = activeResponse.header("WWW-Authenticate")
+                val bearerToken = if (challenge?.contains("Bearer", ignoreCase = true) == true) {
+                    OllamaRegistryClient.fetchBearerToken(client, challenge)
+                } else null
+                if (!bearerToken.isNullOrBlank()) {
+                    activeResponse.close()
+                    val retryReq = reqBuilder.header("Authorization", "Bearer $bearerToken").build()
+                    activeResponse = client.newCall(retryReq).execute()
+                }
+            }
+            activeResponse.use { response ->
                 if (!response.isSuccessful && response.code != 206) {
                     val err = if (response.code == 401 || response.code == 403) {
-                        "Authentication required (HTTP ${response.code}). Add a Hugging Face token in Settings for gated models."
+                        if (isHuggingFaceHost) {
+                            "Authentication required (HTTP ${response.code}). Add a Hugging Face token in Settings for gated models."
+                        } else {
+                            "Registry authorization failed (HTTP ${response.code})."
+                        }
                     } else {
                         "HTTP ${response.code}: ${response.message}"
                     }
@@ -233,7 +255,7 @@ class ModelDownloadWorker(
                                     notifId,
                                     displayName,
                                     pct,
-                                    "${downloaded / (1024 * 1024)} / ${(totalBytes / (1024 * 1024)).coerceAtLeast(1)} MB"
+                                    "${ModelCompatibilityManager.formatBytes(downloaded)} / ${ModelCompatibilityManager.formatModelSizeOrUnknown(totalBytes)}"
                                 )
                                 historyDao.upsert(
                                     DownloadHistoryEntity(
@@ -391,36 +413,21 @@ class ModelDownloadWorker(
     }
 
     private fun validateModelArtifact(file: File, fileName: String): String? {
-        if (!file.exists() || file.length() < 1024L * 1024L) {
-            val head = runCatching {
-                file.inputStream().use { input ->
-                    val buf = ByteArray(256)
-                    val read = input.read(buf)
-                    if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
-                }
-            }.getOrDefault("")
-            if (head.contains("git-lfs.github.com", ignoreCase = true)) {
-                return "Downloaded file is a Git-LFS pointer instead of model weights."
-            }
-            if (head.contains("<!doctype", ignoreCase = true) || head.contains("<html", ignoreCase = true)) {
-                return "Hugging Face returned a webpage instead of weights (model may be gated or require a token)."
-            }
+        if (!file.exists()) {
+            return "Downloaded file is missing."
+        }
+        val detected = ModelHeaderDetector.detect(file)
+        if (detected is DetectedModelFormat.Unsupported) {
+            return detected.reason
+        }
+        if (file.length() < 1024L * 1024L) {
             return "Downloaded model file is too small (${file.length()} bytes) or incomplete."
         }
-        if (fileName.endsWith(".gguf", ignoreCase = true)) {
-            val validMagic = runCatching {
-                file.inputStream().use { input ->
-                    val hdr = ByteArray(4)
-                    input.read(hdr) == 4 &&
-                        hdr[0] == 'G'.code.toByte() &&
-                        hdr[1] == 'G'.code.toByte() &&
-                        hdr[2] == 'U'.code.toByte() &&
-                        hdr[3] == 'F'.code.toByte()
-                }
-            }.getOrDefault(false)
-            if (!validMagic) {
-                return "Downloaded GGUF file has an invalid header."
-            }
+        if (fileName.endsWith(".gguf", ignoreCase = true) && detected != DetectedModelFormat.Gguf) {
+            return "Downloaded file claims to be .gguf but header does not start with GGUF."
+        }
+        if (fileName.endsWith(".litertlm", ignoreCase = true) && detected != DetectedModelFormat.LiteRtLm) {
+            return "Downloaded file claims to be .litertlm but header does not start with LITERTLM."
         }
         return null
     }

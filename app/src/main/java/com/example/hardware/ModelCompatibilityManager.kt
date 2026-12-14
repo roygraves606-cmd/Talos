@@ -1,5 +1,6 @@
 package com.example.hardware
 
+import java.util.Locale
 import kotlin.math.roundToLong
 
 enum class CompatibilityTier(val label: String) {
@@ -27,7 +28,7 @@ data class ModelSpecForCompatibility(
     val modelId: String,
     val displayName: String,
     val architecture: String,
-    val parameterBillions: Double,
+    val parameterBillions: Double?,
     val quantization: String,
     val weightSizeBytes: Long,
     val contextLength: Int,
@@ -64,31 +65,52 @@ data class CompatibilityReport(
 
 /**
  * Evaluates whether a model can be safely downloaded and executed on this device.
- * Downloads are gated by physical RAM and storage fit (excluding virtual/extended RAM),
- * preserving the mandatory >= 40 GB physical RAM rule for 32B models, while allowing
- * both LiteRT-LM (.litertlm) and llama.cpp (.gguf) fallback execution.
+ * Accounts for Android reclaimable page-cache + mmap on GGUF models so fitting 1B–5B
+ * models are not falsely labeled "Tight Fit", while strictly blocking models that exceed
+ * physical RAM (excluding virtual/extended RAM) or lack free storage.
  */
 class ModelCompatibilityManager {
 
     fun evaluate(
         model: ModelSpecForCompatibility,
         hardware: DeviceHardwareSnapshot,
-        targetContextLength: Int = model.contextLength.coerceIn(1024, 4096),
+        targetContextLength: Int = model.contextLength.coerceIn(1024, 2048),
         alreadyDownloaded: Boolean = false
     ): CompatibilityReport {
         val reasons = mutableListOf<String>()
         val warnings = mutableListOf<String>()
+        var hasRealCaution = false
 
         val effectiveCtx = targetContextLength.coerceIn(1024, 4096)
-        val weightBytes = estimateEffectiveWeightBytes(model)
-        val kvCacheBytes = estimateKvCacheBytes(model.parameterBillions, effectiveCtx, model.quantization)
-        val runtimeOverheadBytes = estimateRuntimeOverheadBytes(model.parameterBillions)
-        val totalRuntimeRamBytes = weightBytes + kvCacheBytes + runtimeOverheadBytes
+        val knownParams = model.parameterBillions?.takeIf { it > 0.0 }
+        val knownWeightBytes = model.weightSizeBytes.takeIf { it > 0L } ?: 0L
 
-        // Realistic mobile safety margin: 384 MB or 15% of runtime footprint kept free for Android OS
-        val safetyMarginBytes = maxOf(384L * MB, (totalRuntimeRamBytes * 0.15).roundToLong())
+        val kvCacheBytes = if (knownParams != null) {
+            estimateKvCacheBytes(knownParams, effectiveCtx, model.quantization)
+        } else if (knownWeightBytes > 0L) {
+            // Conservative KV estimate when params are unknown: ~6% of weight size capped at 256 MB
+            (knownWeightBytes * 0.06).roundToLong().coerceIn(48L * MB, 256L * MB)
+        } else 0L
+
+        val runtimeOverheadBytes = when {
+            knownWeightBytes <= 0L -> 0L
+            knownParams != null -> estimateRuntimeOverheadBytes(knownParams)
+            else -> 220L * MB
+        }
+        val totalRuntimeRamBytes = if (knownWeightBytes > 0L) {
+            knownWeightBytes + kvCacheBytes + runtimeOverheadBytes
+        } else 0L
+
+        // Realistic mobile safety margin: 384 MB or 12% of runtime footprint kept free for Android OS
+        val safetyMarginBytes = if (totalRuntimeRamBytes > 0L) {
+            maxOf(384L * MB, (totalRuntimeRamBytes * 0.12).roundToLong())
+        } else 0L
         val requiredTotalPhysicalRam = totalRuntimeRamBytes + safetyMarginBytes
-        val requiredFreeStorage = if (alreadyDownloaded) 0L else (weightBytes * 1.10).roundToLong() + 96L * MB
+        val requiredFreeStorage = if (alreadyDownloaded || knownWeightBytes <= 0L) {
+            0L
+        } else {
+            (knownWeightBytes * 1.10).roundToLong() + 96L * MB
+        }
 
         val bestBackend = when {
             model.runtimeFormat.directlyRunnableOnLlamaCpp -> InferenceBackendCapability.LLAMA_CPP
@@ -97,54 +119,60 @@ class ModelCompatibilityManager {
             else -> InferenceBackendCapability.CPU
         }
 
-        // 1. Runtime format advisory (never blocks download if RAM & storage allow it)
+        // 1. Runtime format advisory
         if (!model.runtimeFormat.directlyRunnableOnDevice) {
             warnings += "Format ${model.runtimeFormat.label} cannot run directly on LiteRT-LM or llama.cpp without conversion."
+            hasRealCaution = true
         }
 
         // 2. Architecture / ABI check
-        if (!hardware.cpuArchitecture.contains("64") && weightBytes > 1_200L * MB) {
+        if (!hardware.cpuArchitecture.contains("64") && knownWeightBytes > 1_200L * MB) {
             reasons += "32-bit ABI (${hardware.cpuArchitecture}) cannot address large model weights safely."
         }
 
-        // 3. Storage check
-        if (!alreadyDownloaded && hardware.freeStorageBytes < requiredFreeStorage) {
+        // 3. Storage check (only when file size is known; never guess unknown size)
+        if (!alreadyDownloaded && knownWeightBytes > 0L && hardware.freeStorageBytes < requiredFreeStorage) {
             reasons += "Insufficient free storage: needs ${formatBytes(requiredFreeStorage)}, available ${formatBytes(hardware.freeStorageBytes)}."
+        } else if (!alreadyDownloaded && knownWeightBytes <= 0L) {
+            warnings += "Download size is unknown; open Model Card to fetch file sizes."
         }
 
         // 4. Parameter tier policy enforcement
-        val params = model.parameterBillions
         val policyLabel = when {
-            params <= 1.05 -> {
-                "Policy <=1B: Allowed on devices with sufficient physical RAM and storage."
+            knownParams == null -> {
+                "Policy Verified by File Size: Parameter count unavailable; checked via actual file size and physical RAM."
             }
-            params <= 4.2 -> {
-                "Policy 1B–4B: Allowed when estimated runtime footprint fits physical RAM."
+            knownParams <= 1.05 -> {
+                "Policy <=1B: Fast and lightweight on most Android devices."
             }
-            params <= 8.5 -> {
+            knownParams <= 5.2 -> {
+                "Policy 1B–5B: Recommended mobile range when runtime footprint fits physical RAM."
+            }
+            knownParams <= 8.5 -> {
                 if (hardware.cpuCores < 6 && bestBackend != InferenceBackendCapability.GPU) {
-                    warnings += "CPU execution on ${hardware.cpuCores} cores may run slowly for 4B–8B models."
+                    warnings += "CPU execution on ${hardware.cpuCores} cores may run slowly for 5B–8B models."
+                    hasRealCaution = true
                 }
                 if (hardware.thermalStatus.isThrottlingRisk) {
-                    warnings += "Device thermal state is ${hardware.thermalStatus.label}; sustained 4B–8B inference may throttle."
+                    warnings += "Device thermal state is ${hardware.thermalStatus.label}; sustained 5B–8B inference may throttle."
+                    hasRealCaution = true
                 }
-                "Policy 4B–8B: Evaluated by physical RAM, storage, and thermal headroom."
+                "Policy 5B–8B: Evaluated by physical RAM, storage, and thermal headroom."
             }
-            params <= 14.5 -> {
+            knownParams <= 14.5 -> {
                 if (hardware.totalPhysicalRamBytes < 10L * GB) {
                     reasons += "8B–14B models typically require >=10 GB physical RAM; device has ${formatBytes(hardware.totalPhysicalRamBytes)}."
                 }
-                "Policy 8B–14B: Requires sufficient physical RAM and storage headroom."
+                "Policy 8B–14B: Requires >=10 GB physical RAM and storage headroom."
             }
-            params < 32.0 -> {
-                val minBytes = (params * 0.85 * GB).roundToLong()
+            knownParams < 32.0 -> {
+                val minBytes = (knownParams * 0.85 * GB).roundToLong()
                 if (hardware.totalPhysicalRamBytes < minBytes) {
                     reasons += "14B–32B model requires >=${formatBytes(minBytes)} physical RAM."
                 }
                 "Policy 14B–32B: Strict physical RAM validation."
             }
-            params <= 34.0 -> {
-                // Mandatory 32B rule: >= 40 GB physical RAM
+            knownParams <= 34.0 -> {
                 val fortyGb = 40L * GB
                 if (hardware.totalPhysicalRamBytes < fortyGb) {
                     reasons += "32B policy blocked: requires at least 40 GB physical RAM (device has ${formatBytes(hardware.totalPhysicalRamBytes)}; virtual/extended RAM does not qualify)."
@@ -153,7 +181,7 @@ class ModelCompatibilityManager {
                 "Policy 32B: Blocked unless physical RAM >= 40 GB and storage sufficient."
             }
             else -> {
-                val minGreaterThan32 = maxOf(44L * GB, (params * 1.35 * GB).roundToLong())
+                val minGreaterThan32 = maxOf(44L * GB, (knownParams * 1.35 * GB).roundToLong())
                 if (hardware.totalPhysicalRamBytes < minGreaterThan32) {
                     reasons += ">32B policy blocked: requires at least ${formatBytes(minGreaterThan32)} physical RAM (device has ${formatBytes(hardware.totalPhysicalRamBytes)}; virtual RAM excluded)."
                 }
@@ -161,23 +189,41 @@ class ModelCompatibilityManager {
             }
         }
 
-        // 5. Physical RAM checks (never count virtual/extended RAM)
-        if (hardware.totalPhysicalRamBytes < totalRuntimeRamBytes) {
-            reasons += "Physical RAM (${formatBytes(hardware.totalPhysicalRamBytes)}) is below estimated runtime footprint (${formatBytes(totalRuntimeRamBytes)})."
-        } else if (hardware.availablePhysicalRamBytes < weightBytes + 128L * MB) {
-            reasons += "Available physical RAM (${formatBytes(hardware.availablePhysicalRamBytes)}) is below model weight size (${formatBytes(weightBytes)} + 128 MB). Free RAM first."
-        } else if (hardware.totalPhysicalRamBytes < requiredTotalPhysicalRam || hardware.availablePhysicalRamBytes < totalRuntimeRamBytes) {
-            warnings += "RAM headroom is tight (${formatBytes(hardware.availablePhysicalRamBytes)} free vs ${formatBytes(totalRuntimeRamBytes)} est. runtime); close background apps for best stability."
+        // 5. Physical RAM checks accounting for Android reclaimable page cache + mmap
+        if (knownWeightBytes > 0L) {
+            val reclaimableBudget = if (!hardware.isLowMemorySystemFlag && hardware.totalPhysicalRamBytes > 0L) {
+                val ratio = if (model.runtimeFormat == RuntimeFormatSupport.GGUF) 0.58 else 0.52
+                maxOf(hardware.availablePhysicalRamBytes, (hardware.totalPhysicalRamBytes * ratio).roundToLong())
+            } else {
+                hardware.availablePhysicalRamBytes
+            }
+
+            val tightRamThreshold = (hardware.totalPhysicalRamBytes * 0.72).roundToLong()
+
+            if (hardware.totalPhysicalRamBytes < totalRuntimeRamBytes) {
+                reasons += "Physical RAM (${formatBytes(hardware.totalPhysicalRamBytes)}) is below estimated runtime footprint (${formatBytes(totalRuntimeRamBytes)})."
+            } else if (reclaimableBudget < knownWeightBytes + 128L * MB) {
+                reasons += "Available physical RAM (${formatBytes(hardware.availablePhysicalRamBytes)} free / ${formatBytes(hardware.totalPhysicalRamBytes)} total) is too low for ${formatBytes(knownWeightBytes)} weights."
+            } else if (hardware.totalPhysicalRamBytes < requiredTotalPhysicalRam || totalRuntimeRamBytes > tightRamThreshold) {
+                warnings += "RAM headroom is tight (${formatBytes(totalRuntimeRamBytes)} est. runtime on ${formatBytes(hardware.totalPhysicalRamBytes)} total RAM); close background apps if needed."
+                hasRealCaution = true
+            }
         }
 
-        // 6. Low battery / thermal advisory
-        if (hardware.batteryLevelPercent < 15 && !hardware.isCharging && params > 1.5) {
-            warnings += "Battery is low (${hardware.batteryLevelPercent}%); plug in charger for large-model inference."
+        // 6. Thermal & low battery advisories
+        if (hardware.thermalStatus.isThrottlingRisk && (knownParams == null || knownParams > 1.5)) {
+            val msg = "Device is warm (${hardware.thermalStatus.label}); inference threads may be throttled."
+            if (msg !in warnings) warnings += msg
+            hasRealCaution = true
+        }
+        if (hardware.batteryLevelPercent < 15 && !hardware.isCharging && (knownParams ?: 0.0) > 1.5) {
+            warnings += "Battery is low (${hardware.batteryLevelPercent}%); plug in charger for sustained inference."
+            hasRealCaution = true
         }
 
         val tier = when {
             reasons.isNotEmpty() -> CompatibilityTier.RED
-            warnings.isNotEmpty() -> CompatibilityTier.YELLOW
+            hasRealCaution -> CompatibilityTier.YELLOW
             else -> CompatibilityTier.GREEN
         }
 
@@ -188,7 +234,7 @@ class ModelCompatibilityManager {
             tier = tier,
             canDownload = canDownload,
             canRunOnDevice = canRunOnDevice,
-            weightSizeBytes = weightBytes,
+            weightSizeBytes = knownWeightBytes,
             estimatedKvCacheBytes = kvCacheBytes,
             estimatedRuntimeOverheadBytes = runtimeOverheadBytes,
             estimatedTotalRuntimeRamBytes = totalRuntimeRamBytes,
@@ -204,23 +250,11 @@ class ModelCompatibilityManager {
         )
     }
 
-    private fun estimateEffectiveWeightBytes(model: ModelSpecForCompatibility): Long {
-        if (model.weightSizeBytes > 0L) return model.weightSizeBytes
-        val bytesPerParam = when {
-            model.quantization.contains("4", ignoreCase = true) -> 0.58
-            model.quantization.contains("8", ignoreCase = true) -> 1.08
-            model.quantization.contains("16", ignoreCase = true) -> 2.05
-            else -> 0.72
-        }
-        return (model.parameterBillions * 1_000_000_000.0 * bytesPerParam).roundToLong()
-    }
-
     private fun estimateKvCacheBytes(
         parameterBillions: Double,
         contextLength: Int,
         quantization: String
     ): Long {
-        // Mobile GQA/MHA KV cache estimate per token
         val bytesPerToken = when {
             parameterBillions <= 0.7 -> 24_000L
             parameterBillions <= 1.6 -> 44_000L
@@ -236,8 +270,8 @@ class ModelCompatibilityManager {
 
     private fun estimateRuntimeOverheadBytes(parameterBillions: Double): Long {
         val baseEngine = 140L * MB
-        val tensorWorkspace = (parameterBillions * 50L * MB).roundToLong()
-        return baseEngine + tensorWorkspace.coerceAtMost(1_800L * MB)
+        val tensorWorkspace = (parameterBillions * 45L * MB).roundToLong()
+        return baseEngine + tensorWorkspace.coerceAtMost(1_600L * MB)
     }
 
     companion object {
@@ -245,13 +279,53 @@ class ModelCompatibilityManager {
         private const val GB = 1024L * 1024L * 1024L
 
         fun formatBytes(bytes: Long): String {
-            if (bytes <= 0L) return "0 MB"
+            if (bytes <= 0L) return "0 B"
+            if (bytes < 1024L) return "$bytes B"
+            if (bytes < MB) {
+                val kb = bytes / 1024.0
+                return String.format(Locale.US, "%.0f KB", kb.coerceAtLeast(1.0))
+            }
             val gb = bytes / (1024.0 * 1024.0 * 1024.0)
             return if (gb >= 1.0) {
-                String.format("%.2f GB", gb)
+                String.format(Locale.US, "%.2f GB", gb)
+            } else {
+                val mb = (bytes / (1024.0 * 1024.0)).coerceAtLeast(1.0)
+                String.format(Locale.US, "%.0f MB", mb)
+            }
+        }
+
+        fun formatModelSizeOrUnknown(bytes: Long?): String {
+            if (bytes == null || bytes <= 0L) return "Unknown"
+            if (bytes < 1024L) return "$bytes B"
+            if (bytes < MB) {
+                val kb = bytes / 1024.0
+                return String.format(Locale.US, "%.0f KB", kb.coerceAtLeast(1.0))
+            }
+            val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+            return if (gb >= 1.0) {
+                String.format(Locale.US, "%.2f GB", gb)
             } else {
                 val mb = bytes / (1024.0 * 1024.0)
-                String.format("%.0f MB", mb)
+                if (mb >= 10.0) {
+                    String.format(Locale.US, "%.0f MB", mb)
+                } else {
+                    String.format(Locale.US, "%.2f MB", mb)
+                }
+            }
+        }
+
+        fun formatParamsOrUnknown(parameterBillions: Double?): String {
+            val params = parameterBillions?.takeIf { it > 0.0 } ?: return "Unknown"
+            return if (params < 1.0) {
+                val millions = (params * 1000.0).roundToLong()
+                "${millions}M"
+            } else {
+                val rounded = if (params % 1.0 == 0.0) {
+                    String.format(Locale.US, "%.0fB", params)
+                } else {
+                    String.format(Locale.US, "%.1fB", params)
+                }
+                rounded
             }
         }
     }

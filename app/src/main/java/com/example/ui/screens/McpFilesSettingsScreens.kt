@@ -110,9 +110,9 @@ fun McpToolsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Text("Localhost MCP Servers", style = MaterialTheme.typography.headlineSmall)
+            Text("Local In-Process MCP Servers", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "All servers run inside the app process on 127.0.0.1 with per-session token verification.",
+                "All servers run inside the app process via JSON-RPC 2.0 with per-session token verification and offline isolation.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -201,7 +201,7 @@ fun McpToolsScreen(
         }
 
         item {
-            SectionHeader("Localhost MCP Server Logs", actionLabel = "Clear", onAction = onClearLogs)
+            SectionHeader("Local MCP Server Logs", actionLabel = "Clear", onAction = onClearLogs)
         }
 
         if (logs.isEmpty()) {
@@ -245,7 +245,7 @@ fun McpToolsScreen(
                     val snapshot = argValues.toMap().filterValues { it.isNotBlank() }
                     onExecuteTool(tool.name, snapshot, false)
                     selectedTool = null
-                }) { Text("Execute via 127.0.0.1") }
+                }) { Text("Execute via Local MCP") }
             },
             dismissButton = {
                 TextButton(onClick = { selectedTool = null }) { Text("Cancel") }

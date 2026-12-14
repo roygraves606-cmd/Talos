@@ -214,7 +214,7 @@ fun HomeScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             StatusDotPill(
-                                label = if (srv.isRunning) "127.0.0.1" else "Stopped",
+                                label = if (srv.isRunning) "In-Process" else "Standby",
                                 active = srv.isRunning
                             )
                             Text(srv.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -379,11 +379,23 @@ fun DeviceMonitorScreen(
                     TelemetryRow("Est. Model RAM", ModelCompatibilityManager.formatBytes(inferenceState.estimatedModelRamBytes))
                     TelemetryRow("App Consumption", ModelCompatibilityManager.formatBytes(hardware.appRamUsedBytes))
                     TelemetryRow("State", when {
-                        inferenceState.isLoading -> "Loading weights…"
+                        inferenceState.isLoading -> inferenceState.loadingStatusText ?: "Loading weights…"
                         inferenceState.isGenerating -> "Generating tokens…"
                         inferenceState.isReady -> "Ready (Offline)"
                         else -> "Unloaded"
                     })
+                    if (inferenceState.metrics.lastLoadTimeMs > 0L) {
+                        TelemetryRow("Last Load Time", "${inferenceState.metrics.lastLoadTimeMs} ms")
+                    }
+                    if (inferenceState.metrics.lastFirstTokenMs > 0L) {
+                        TelemetryRow(
+                            "Last Speed",
+                            "TTFT ${inferenceState.metrics.lastFirstTokenMs} ms · ${"%.1f".format(inferenceState.metrics.lastTokensPerSec)} tok/s"
+                        )
+                    }
+                    inferenceState.thermalWarning?.let { warn ->
+                        Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
                     inferenceState.memoryPressureWarning?.let { warn ->
                         Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
                     }
@@ -472,7 +484,7 @@ fun DeviceMonitorScreen(
                     PolicyLine("1B – 4B", "Allowed when weight + KV cache + overhead + margin fit physical RAM.")
                     PolicyLine("4B – 8B", "Requires memory fit plus core count, GPU, and thermal checks.")
                     PolicyLine("8B – 14B", "Requires >= 12 GB physical RAM and sufficient storage.")
-                    PolicyLine("32B+", "Hard-blocked unless physical RAM >= 40 GB (virtual RAM excluded), storage fits, and runtime is .litertlm.")
+                    PolicyLine("32B+", "Hard-blocked unless physical RAM >= 40 GB (virtual RAM excluded), storage fits, and runtime is .litertlm or .gguf.")
                 }
             }
         }

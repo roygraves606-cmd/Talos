@@ -31,10 +31,14 @@ import com.example.hardware.CompatibilityTier
 import com.example.hardware.DeviceHardwareSnapshot
 import com.example.hardware.InferenceBackendCapability
 import com.example.huggingface.HfDiscoveredModel
+import com.example.huggingface.HfRepoFile
 import com.example.huggingface.ModelSearchQuery
+import com.example.huggingface.OllamaModelPreview
 import com.example.huggingface.ParamSizeFilter
+import com.example.inference.DetectedModelFormat
 import com.example.inference.InferenceRuntimeState
 import com.example.inference.InferenceSamplerSettings
+import com.example.inference.ModelHeaderDetector
 import com.example.mcp.McpServerRuntimeStatus
 import com.example.mcp.McpToolCallResult
 import com.example.security.KeystoreCryptoManager
@@ -59,13 +63,30 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+enum class ModelDiscoverySource(val label: String) {
+    HUGGING_FACE("Hugging Face"),
+    OLLAMA("Ollama Library")
+}
+
 data class ModelsDiscoveryUiState(
+    val activeSource: ModelDiscoverySource = ModelDiscoverySource.HUGGING_FACE,
     val query: ModelSearchQuery = ModelSearchQuery(),
     val isSearching: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val isInspectingDetail: Boolean = false,
+    val fromCache: Boolean = false,
+    val nextPageUrls: List<String> = emptyList(),
     val results: List<HfDiscoveredModel> = emptyList(),
     val selectedModelDetail: HfDiscoveredModel? = null,
-    val searchError: String? = null
-)
+    val searchError: String? = null,
+    val ollamaInput: String = "",
+    val isLoadingOllama: Boolean = false,
+    val ollamaPreview: OllamaModelPreview? = null,
+    val ollamaError: String? = null
+) {
+    val canLoadMore: Boolean
+        get() = nextPageUrls.isNotEmpty()
+}
 
 data class ChatUiState(
     val activeConversationId: Long? = null,
@@ -74,7 +95,7 @@ data class ChatUiState(
     val temperature: Double = 0.7,
     val topP: Double = 0.95,
     val topK: Int = 40,
-    val contextLength: Int = 4096,
+    val contextLength: Int = 2048,
     val error: String? = null
 )
 
@@ -181,6 +202,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     val hasHfTokenSaved: StateFlow<Boolean> = _hasHfTokenSaved.asStateFlow()
 
     private var chatJob: Job? = null
+    private var loadModelJob: Job? = null
     private var lastLiveChatConvId: Long? = null
     private var lastLiveChatEpoch: Long = -1L
 
@@ -278,24 +300,45 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun clearInferenceError() {
+        app.inferenceEngine.clearError()
+    }
+
+    fun clearSearchError() {
+        _modelsUi.update { it.copy(searchError = null) }
+    }
+
+    fun clearOllamaError() {
+        _modelsUi.update { it.copy(ollamaError = null) }
+    }
+
     fun evaluateDownloadedCompatibility(model: DownloadedModelEntity): CompatibilityReport {
-        val isGguf = model.fileName.endsWith(".gguf", ignoreCase = true)
+        val localFile = File(model.localPath)
+        val runtimeFormat = if (localFile.exists() && localFile.isFile) {
+            when (ModelHeaderDetector.detect(localFile)) {
+                DetectedModelFormat.Gguf -> com.example.hardware.RuntimeFormatSupport.GGUF
+                DetectedModelFormat.LiteRtLm -> com.example.hardware.RuntimeFormatSupport.LITERT_LM
+                is DetectedModelFormat.Unsupported -> com.example.hardware.RuntimeFormatSupport.UNSUPPORTED
+            }
+        } else {
+            when {
+                model.fileName.endsWith(".gguf", ignoreCase = true) -> com.example.hardware.RuntimeFormatSupport.GGUF
+                model.fileName.endsWith(".litertlm", ignoreCase = true) -> com.example.hardware.RuntimeFormatSupport.LITERT_LM
+                else -> com.example.hardware.RuntimeFormatSupport.UNSUPPORTED
+            }
+        }
         val spec = com.example.hardware.ModelSpecForCompatibility(
             modelId = model.repoId,
             displayName = model.displayName,
             architecture = model.architecture,
-            parameterBillions = model.parameterBillions,
+            parameterBillions = model.parameterBillions.takeIf { it > 0.0 },
             quantization = model.quantization,
             weightSizeBytes = model.fileSizeBytes,
             contextLength = preferences.value.defaultContextLength,
-            runtimeFormat = if (isGguf) {
-                com.example.hardware.RuntimeFormatSupport.GGUF
-            } else {
-                com.example.hardware.RuntimeFormatSupport.LITERT_LM
-            },
+            runtimeFormat = runtimeFormat,
             primaryArtifactName = model.fileName,
-            requiresConversion = false,
-            supportsGpuBackend = if (isGguf) false else model.supportsGpu
+            requiresConversion = !runtimeFormat.directlyRunnableOnDevice,
+            supportsGpuBackend = if (runtimeFormat == com.example.hardware.RuntimeFormatSupport.GGUF) false else model.supportsGpu
         )
         return app.compatibilityManager.evaluate(spec, _hardware.value, alreadyDownloaded = true)
     }
@@ -308,24 +351,34 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         _modelsUi.update { it.copy(query = transform(it.query)) }
     }
 
-    fun searchModels() {
+    fun searchModels(forceRefresh: Boolean = false) {
         searchModelsJob?.cancel()
         searchModelsJob = viewModelScope.launch {
-            _modelsUi.update { it.copy(isSearching = true, searchError = null) }
+            _modelsUi.update { it.copy(isSearching = true, isLoadingMore = false, searchError = null) }
             try {
-                val res = app.downloadManager.searchHubModels(_modelsUi.value.query, preferences.value.offlineMode)
+                val res = app.downloadManager.searchHubModels(
+                    query = _modelsUi.value.query,
+                    offlineMode = preferences.value.offlineMode,
+                    forceRefresh = forceRefresh
+                )
                 res.fold(
-                    onSuccess = { list ->
+                    onSuccess = { page ->
                         _modelsUi.update {
                             it.copy(
                                 isSearching = false,
-                                results = list.distinctBy { m -> m.repoId }
+                                fromCache = page.fromCache,
+                                nextPageUrls = page.nextPageUrls,
+                                results = page.models.distinctBy { m -> m.repoId }
                             )
                         }
                     },
                     onFailure = { err ->
                         _modelsUi.update {
-                            it.copy(isSearching = false, searchError = err.message ?: "Search failed")
+                            it.copy(
+                                isSearching = false,
+                                nextPageUrls = emptyList(),
+                                searchError = err.message ?: "Search failed"
+                            )
                         }
                     }
                 )
@@ -339,19 +392,100 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun loadMoreModels() {
+        val current = _modelsUi.value
+        if (current.isSearching || current.isLoadingMore || current.nextPageUrls.isEmpty()) return
+        viewModelScope.launch {
+            _modelsUi.update { it.copy(isLoadingMore = true, searchError = null) }
+            try {
+                val res = app.downloadManager.loadMoreHubModels(
+                    query = _modelsUi.value.query,
+                    nextPageUrls = _modelsUi.value.nextPageUrls,
+                    existingModels = _modelsUi.value.results,
+                    offlineMode = preferences.value.offlineMode
+                )
+                res.fold(
+                    onSuccess = { page ->
+                        _modelsUi.update {
+                            it.copy(
+                                isLoadingMore = false,
+                                nextPageUrls = page.nextPageUrls,
+                                results = page.models.distinctBy { m -> m.repoId }
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _modelsUi.update { it.copy(isLoadingMore = false) }
+                        _snackbarMessage.value = err.message ?: "Failed to load more models"
+                    }
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _modelsUi.update { it.copy(isLoadingMore = false) }
+                _snackbarMessage.value = t.message ?: "Failed to load more models"
+            }
+        }
+    }
+
     fun inspectModel(model: HfDiscoveredModel) {
-        _modelsUi.update { it.copy(selectedModelDetail = model) }
-        if (!preferences.value.offlineMode) {
-            viewModelScope.launch {
-                app.downloadManager.inspectModelDetails(model.repoId, false).onSuccess { enriched ->
-                    _modelsUi.update { it.copy(selectedModelDetail = enriched) }
+        val needsDetailFetch = !model.hasDetailedFileSizes || model.modelCardExcerpt == null
+        _modelsUi.update {
+            it.copy(
+                selectedModelDetail = model,
+                isInspectingDetail = needsDetailFetch && !preferences.value.offlineMode
+            )
+        }
+        viewModelScope.launch {
+            val res = app.downloadManager.inspectModelDetails(
+                repoId = model.repoId,
+                offlineMode = preferences.value.offlineMode,
+                preferredFileName = model.selectedRuntimeFile?.fileName
+            )
+            res.fold(
+                onSuccess = { enriched ->
+                    _modelsUi.update { state ->
+                        val updatedList = state.results.map { item ->
+                            if (item.repoId == enriched.repoId) enriched else item
+                        }
+                        val updatedDetail = if (state.selectedModelDetail?.repoId == enriched.repoId) {
+                            enriched
+                        } else {
+                            state.selectedModelDetail
+                        }
+                        state.copy(
+                            isInspectingDetail = false,
+                            results = updatedList,
+                            selectedModelDetail = updatedDetail
+                        )
+                    }
+                },
+                onFailure = {
+                    _modelsUi.update { it.copy(isInspectingDetail = false) }
                 }
+            )
+        }
+    }
+
+    fun selectModelRuntimeFile(model: HfDiscoveredModel, file: HfRepoFile) {
+        viewModelScope.launch {
+            val updated = app.downloadManager.selectRuntimeFile(model, file)
+            _modelsUi.update { state ->
+                val updatedList = state.results.map { item ->
+                    if (item.repoId == updated.repoId) updated else item
+                }
+                val updatedDetail = if (state.selectedModelDetail?.repoId == updated.repoId) {
+                    updated
+                } else {
+                    state.selectedModelDetail
+                }
+                state.copy(results = updatedList, selectedModelDetail = updatedDetail)
             }
         }
     }
 
     fun dismissModelDetail() {
-        _modelsUi.update { it.copy(selectedModelDetail = null) }
+        _modelsUi.update { it.copy(selectedModelDetail = null, isInspectingDetail = false) }
     }
 
     fun downloadModel(model: HfDiscoveredModel) {
@@ -360,6 +494,56 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             res.fold(
                 onSuccess = { _snackbarMessage.value = "Download queued: ${model.displayName}" },
                 onFailure = { _snackbarMessage.value = it.message ?: "Download blocked" }
+            )
+        }
+    }
+
+    fun setDiscoverySource(source: ModelDiscoverySource) {
+        _modelsUi.update { it.copy(activeSource = source) }
+    }
+
+    fun updateOllamaInput(input: String) {
+        _modelsUi.update { it.copy(ollamaInput = input, ollamaError = null) }
+    }
+
+    fun lookupOllamaModel(forceRefresh: Boolean = false) {
+        val raw = _modelsUi.value.ollamaInput
+        viewModelScope.launch {
+            _modelsUi.update { it.copy(isLoadingOllama = true, ollamaError = null) }
+            val res = app.downloadManager.inspectOllamaModel(
+                rawNameTag = raw,
+                offlineMode = preferences.value.offlineMode,
+                forceRefresh = forceRefresh
+            )
+            res.fold(
+                onSuccess = { preview ->
+                    _modelsUi.update {
+                        it.copy(
+                            isLoadingOllama = false,
+                            ollamaPreview = preview,
+                            ollamaError = null
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _modelsUi.update {
+                        it.copy(
+                            isLoadingOllama = false,
+                            ollamaPreview = null,
+                            ollamaError = err.message ?: "Failed to inspect Ollama model."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun downloadOllamaModel(preview: OllamaModelPreview) {
+        viewModelScope.launch {
+            val res = app.downloadManager.enqueueOllamaDownload(preview, preferences.value.offlineMode)
+            res.fold(
+                onSuccess = { _snackbarMessage.value = "Download queued: ${preview.reference}" },
+                onFailure = { _snackbarMessage.value = it.message ?: "Ollama download blocked" }
             )
         }
     }
@@ -394,7 +578,10 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     // ---- LiteRT-LM Model Loading & Offline Chat ----
 
     fun loadModel(model: DownloadedModelEntity, preferredBackend: InferenceBackendCapability? = null) {
-        viewModelScope.launch {
+        loadModelJob?.cancel()
+        app.inferenceEngine.clearError()
+        _chatUi.update { it.copy(error = null) }
+        loadModelJob = viewModelScope.launch {
             val settings = InferenceSamplerSettings(
                 systemPrompt = _chatUi.value.systemPrompt,
                 temperature = _chatUi.value.temperature,
@@ -409,7 +596,9 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     app.preferencesRepository.setActiveModelRepoId(model.repoId)
                     refreshHardware()
                     _chatUi.update { it.copy(error = null) }
-                    _snackbarMessage.value = "Loaded ${model.displayName} on ${backend.label}"
+                    val loadMs = inferenceState.value.metrics.lastLoadTimeMs
+                    val timeHint = if (loadMs > 0L) " (${"%.1f".format(loadMs / 1000.0)}s)" else ""
+                    _snackbarMessage.value = "Loaded ${model.displayName} on ${backend.label}$timeHint"
                 },
                 onFailure = { err ->
                     _snackbarMessage.value = err.message ?: "Model load failed"
@@ -503,6 +692,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
+        app.inferenceEngine.clearError()
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
             val now = System.currentTimeMillis()
@@ -521,18 +711,18 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 db.conversationDao().updateTitleAndTime(cid, trimmed.take(36), now)
             }
 
-            // Build prompt sent to local model, dynamically injecting matched Lorebook items
-            // and replaying recent history cleanly when resuming after reload or Agent Mode.
+            // Build clean user prompt with matched Lorebook & compact history replay when needed.
+            // Avoid wrapping normal user turns in "User:" prefixes that can trigger stop tokens.
             val promptForModel = buildString {
                 if (characterDraft != null) {
-                    val recentTexts = priorMessages.takeLast(8).map { it.content } + trimmed
+                    val recentTexts = priorMessages.takeLast(6).map { it.content } + trimmed
                     val matchedLore = RoleplayPromptEngine.matchLorebookEntries(
                         lorebook = characterDraft.lorebook,
                         recentMessagesAndPrompt = recentTexts
                     )
                     if (matchedLore.isNotEmpty()) {
-                        append("[World Lore Context:\n")
-                        matchedLore.forEach { lore ->
+                        append("[World Context:\n")
+                        matchedLore.take(3).forEach { lore ->
                             append("- ")
                                 .append(lore.key.trim())
                                 .append(": ")
@@ -541,43 +731,31 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                                         lore.value.trim(),
                                         characterDraft.effectiveCharName,
                                         userName
-                                    )
+                                    ).take(220)
                                 )
                                 .append("\n")
                         }
                         append("]\n\n")
                     }
-                    val hasPriorUserTurn = priorMessages.any { it.role == "user" }
-                    val openingAssistantMsg = priorMessages.firstOrNull { it.role == "assistant" }
-                    if (!hasPriorUserTurn && openingAssistantMsg != null) {
-                        append("[Your previous opening message as ")
-                            .append(characterDraft.effectiveCharName)
-                            .append(":\n")
-                            .append(openingAssistantMsg.content)
-                            .append("]\n\n")
-                    }
                 }
                 if (needsHistoryReplay && priorMessages.any { it.role == "user" }) {
-                    append("[Recent Conversation Context:\n")
-                    priorMessages.takeLast(6).forEach { m ->
+                    append("[Recent Conversation:\n")
+                    priorMessages.takeLast(4).forEach { m ->
                         val speaker = if (m.role == "user") userName else (characterDraft?.effectiveCharName ?: "Assistant")
-                        append(speaker).append(": ").append(m.content.take(450)).append("\n")
+                        append(speaker).append(": ").append(m.content.take(300)).append("\n")
                     }
                     append("]\n\n")
                 }
                 if (characterDraft != null && characterDraft.postHistoryInstructions.isNotBlank()) {
-                    append("[Post-History Instruction:\n")
+                    append("[Instruction: ")
                     append(
                         RoleplayPromptEngine.replaceMacros(
                             characterDraft.postHistoryInstructions,
                             characterDraft.effectiveCharName,
                             userName
-                        )
+                        ).take(280)
                     )
-                    append("\n]\n\n")
-                }
-                if (characterDraft != null) {
-                    append(userName).append(": ")
+                    append("]\n\n")
                 }
                 append(trimmed)
             }
@@ -611,7 +789,26 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                             inferenceMs = System.currentTimeMillis() - startMs
                         )
                     )
+                } else {
+                    _chatUi.update {
+                        it.copy(
+                            error = "Model returned an empty response. Try sending again, lowering context length, or switching models."
+                        )
+                    }
                 }
+            } catch (ce: CancellationException) {
+                val partial = accumulator.toString().trim()
+                if (partial.isNotEmpty()) {
+                    db.conversationDao().insertMessage(
+                        ChatMessageEntity(
+                            conversationId = cid,
+                            role = "assistant",
+                            content = "$partial\n[Stopped]",
+                            inferenceMs = System.currentTimeMillis() - startMs
+                        )
+                    )
+                }
+                throw ce
             } catch (e: Exception) {
                 val partial = accumulator.toString().trim()
                 if (partial.isNotEmpty()) {
@@ -624,7 +821,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     )
                 }
-                _chatUi.update { it.copy(error = e.message) }
+                _chatUi.update { it.copy(error = e.message ?: "Generation failed.") }
             } finally {
                 _chatUi.update { it.copy(streamingReply = "") }
                 LocalInferenceService.stop(app)
@@ -1043,16 +1240,33 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     error = null
                 )
             }
-            app.inferenceEngine.resetConversation(
-                InferenceSamplerSettings(
-                    systemPrompt = baseSystemPrompt,
-                    temperature = _chatUi.value.temperature,
-                    topP = _chatUi.value.topP,
-                    topK = _chatUi.value.topK,
-                    contextLength = _chatUi.value.contextLength
-                )
+            val samplerSettings = InferenceSamplerSettings(
+                systemPrompt = baseSystemPrompt,
+                temperature = _chatUi.value.temperature,
+                topP = _chatUi.value.topP,
+                topK = _chatUi.value.topK,
+                contextLength = _chatUi.value.contextLength
             )
+            app.inferenceEngine.resetConversation(
+                settings = samplerSettings,
+                initialAssistantGreeting = opening.takeIf { it.isNotEmpty() }
+            )
+            lastLiveChatConvId = convId
+            lastLiveChatEpoch = inferenceState.value.conversationEpoch
             onReadyToOpenChat()
+
+            // If no model is loaded yet, auto-load the preferred/compatible downloaded model
+            // so the user can chat with the character immediately instead of hitting a dead send button.
+            if (!inferenceState.value.isReady && !inferenceState.value.isLoading) {
+                val downloaded = withContext(Dispatchers.IO) { db.downloadedModelDao().getAllOnce() }
+                val preferredId = preferences.value.activeModelRepoId
+                val candidate = preferredId?.let { id -> downloaded.firstOrNull { it.repoId == id } }
+                    ?: downloaded.firstOrNull { evaluateDownloadedCompatibility(it).tier != CompatibilityTier.RED }
+                    ?: downloaded.firstOrNull()
+                if (candidate != null) {
+                    loadModel(candidate, null)
+                }
+            }
         }
     }
 

@@ -72,7 +72,7 @@ enum class ThermalCondition(val label: String, val isThrottlingRisk: Boolean) {
     UNKNOWN("Unavailable", false)
 }
 
-class DeviceHardwareDetector(private val context: Context) {
+open class DeviceHardwareDetector(private val context: Context) {
 
     @Volatile
     private var cachedGpuInfo: Pair<String, String>? = null
@@ -120,7 +120,7 @@ class DeviceHardwareDetector(private val context: Context) {
         )
     }
 
-    fun collectSnapshot(modelsDirectory: File? = null): DeviceHardwareSnapshot {
+    open fun collectSnapshot(modelsDirectory: File? = null): DeviceHardwareSnapshot {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         runCatching { activityManager?.getMemoryInfo(memInfo) }

@@ -12,7 +12,11 @@ import com.example.agent.AgentActionParser
 import com.example.agent.AgentDecision
 import com.example.data.local.LocalMindDatabase
 import com.example.hardware.DeviceHardwareDetector
+import com.example.hardware.DeviceHardwareSnapshot
+import com.example.hardware.InferenceBackendCapability
+import com.example.hardware.ThermalCondition
 import com.example.huggingface.ModelDownloadWorker
+import com.example.inference.InferenceSamplerSettings
 import com.example.inference.LiteRtLmInferenceEngine
 import com.example.inference.LlamaCppRunner
 import com.example.service.LocalInferenceService
@@ -170,10 +174,20 @@ class AgentAndStabilityTest {
             val htmlErr = LiteRtLmInferenceEngine.validateModelFileOnDisk(htmlPage)
             assertNotNull(htmlErr)
 
-            val validModel = File(dir, "valid.litertlm").apply {
+            val randomHeader = File(dir, "corrupt.litertlm").apply {
                 outputStream().use { out ->
                     val chunk = ByteArray(64 * 1024) { 0x5A }
-                    repeat(18) { out.write(chunk) } // > 1 MB
+                    repeat(18) { out.write(chunk) } // > 1 MB but lacks LITERTLM/GGUF header
+                }
+            }
+            val corruptErr = LiteRtLmInferenceEngine.validateModelFileOnDisk(randomHeader)
+            assertNotNull(corruptErr)
+
+            val validModel = File(dir, "valid.litertlm").apply {
+                outputStream().use { out ->
+                    out.write("LITERTLM".toByteArray(Charsets.US_ASCII))
+                    val chunk = ByteArray(64 * 1024) { 0x5A }
+                    repeat(18) { out.write(chunk) } // > 1 MB with real LITERTLM magic
                 }
             }
             assertNull(LiteRtLmInferenceEngine.validateModelFileOnDisk(validModel))
@@ -220,5 +234,191 @@ class AgentAndStabilityTest {
         LocalInferenceService.start(context, "LocalMind AI", "Loading test")
         LocalInferenceService.updateProgress(context, "LocalMind AI", "Step 1")
         LocalInferenceService.stop(context)
+    }
+
+    @Test
+    fun `llama cpp runner falls back from mmap to no-mmap and lower n_ctx then streams tokens`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dir = Files.createTempDirectory("gguf_retry_test").toFile()
+        try {
+            val ggufFile = File(dir, "Qwen3.5-2B-Q4_K_M.gguf").apply {
+                outputStream().use { out ->
+                    out.write(byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte()))
+                    out.write(ByteArray(2 * 1024 * 1024) { 0x1A })
+                }
+            }
+
+            val observedAttempts = mutableListOf<LlamaCppRunner.GgufLoadAttempt>()
+            val fakeFactory = object : LlamaCppRunner.LlamaSessionFactory {
+                override fun openSession(
+                    file: File,
+                    fileUri: String,
+                    attempt: LlamaCppRunner.GgufLoadAttempt,
+                    tokenCallback: (String) -> Unit
+                ): LlamaCppRunner.LlamaSession {
+                    assertTrue(fileUri.startsWith("file://"))
+                    observedAttempts += attempt
+                    // Fail mmap=true and n_ctx=4096; succeed at n_ctx=2048, use_mmap=false (PocketPal/LlamaHelper profile)
+                    if (attempt.useMmap || attempt.nCtx > 2048) {
+                        throw IllegalStateException("Failed to initialize llama context")
+                    }
+                    return object : LlamaCppRunner.LlamaSession {
+                        private var cb: (String) -> Unit = tokenCallback
+                        override val contextPtr: Long = 0x123456L
+                        override val modelDetails: Map<String, Any> = mapOf("desc" to "qwen35")
+                        override fun setTokenCallback(callback: (String) -> Unit) {
+                            cb = callback
+                        }
+                        override fun getFormattedChat(messages: List<Map<String, Any>>, chatTemplate: String): String =
+                            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+                        override fun completion(params: Map<String, Any>): Map<String, Any> {
+                            cb("Hello")
+                            cb("!")
+                            return mapOf("text" to "Hello!")
+                        }
+                        override fun stopCompletion() = Unit
+                        override fun release() = Unit
+                    }
+                }
+            }
+
+            val hardware = fakeHardwareSnapshot()
+
+            val runner = LlamaCppRunner(context, fakeFactory) { emptyList() }
+            val loadRes = runner.loadModel(ggufFile, InferenceSamplerSettings(contextLength = 4096), hardware)
+            assertTrue("Expected fallback load to succeed: ${loadRes.exceptionOrNull()?.message}", loadRes.isSuccess)
+            assertTrue(runner.isLoaded(ggufFile.absolutePath))
+            assertEquals(4, observedAttempts.size)
+            assertFalse(observedAttempts.last().useMmap)
+            assertEquals(2048, observedAttempts.last().nCtx)
+
+            val streamed = StringBuilder()
+            runner.streamChat(
+                prompt = "hi",
+                settings = InferenceSamplerSettings(),
+                hardware = hardware,
+                isMemoryCritical = { false },
+                onDelta = { streamed.append(it) }
+            )
+            assertEquals("Hello!", streamed.toString())
+            runner.unload()
+            assertFalse(runner.isLoaded(ggufFile.absolutePath))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `llama cpp runner surfaces native error logs instead of generic null engine message`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dir = Files.createTempDirectory("gguf_native_err_test").toFile()
+        try {
+            val ggufFile = File(dir, "Gemma-4-E2B-IQ3_M.gguf").apply {
+                outputStream().use { out ->
+                    out.write(byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte()))
+                    out.write(ByteArray(2 * 1024 * 1024) { 0x33 })
+                }
+            }
+
+            var callCount = 0
+            val failingFactory = object : LlamaCppRunner.LlamaSessionFactory {
+                override fun openSession(
+                    file: File,
+                    fileUri: String,
+                    attempt: LlamaCppRunner.GgufLoadAttempt,
+                    tokenCallback: (String) -> Unit
+                ): LlamaCppRunner.LlamaSession {
+                    callCount++
+                    throw IllegalStateException("Failed to initialize llama context")
+                }
+            }
+
+            val logSnapshots = ArrayDeque(
+                listOf(
+                    listOf("D/RNLlama: older line"),
+                    listOf(
+                        "D/RNLlama: older line",
+                        "E/RNLlama: unable to load model: failed to allocate buffer of size 2400 MiB"
+                    )
+                )
+            )
+
+            val hardware = fakeHardwareSnapshot()
+            val runner = LlamaCppRunner(context, failingFactory) {
+                if (logSnapshots.isNotEmpty()) logSnapshots.removeFirst() else emptyList()
+            }
+            val loadRes = runner.loadModel(ggufFile, InferenceSamplerSettings(contextLength = 4096), hardware)
+            assertTrue(loadRes.isFailure)
+            assertTrue(callCount > 1)
+            val errMsg = loadRes.exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected native log error in message, got: $errMsg", errMsg.contains("failed to allocate buffer of size 2400 MiB"))
+            assertFalse(errMsg.contains("context ID", ignoreCase = true))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `llama cpp runner stops retrying immediately on non-retryable architecture or ABI error`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dir = Files.createTempDirectory("gguf_non_retry_test").toFile()
+        try {
+            val ggufFile = File(dir, "bad-arch.gguf").apply {
+                outputStream().use { out ->
+                    out.write(byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte()))
+                    out.write(ByteArray(2 * 1024 * 1024) { 0x44 })
+                }
+            }
+            var callCount = 0
+            val failingFactory = object : LlamaCppRunner.LlamaSessionFactory {
+                override fun openSession(
+                    file: File,
+                    fileUri: String,
+                    attempt: LlamaCppRunner.GgufLoadAttempt,
+                    tokenCallback: (String) -> Unit
+                ): LlamaCppRunner.LlamaSession {
+                    callCount++
+                    throw IllegalStateException("unknown model architecture: 'custom_arch'")
+                }
+            }
+            val runner = LlamaCppRunner(context, failingFactory) { emptyList() }
+            val res = runner.loadModel(ggufFile, InferenceSamplerSettings(contextLength = 4096), fakeHardwareSnapshot())
+            assertTrue(res.isFailure)
+            assertEquals(1, callCount)
+            assertTrue(res.exceptionOrNull()?.message.orEmpty().contains("unknown model architecture: 'custom_arch'"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun fakeHardwareSnapshot(): DeviceHardwareSnapshot {
+        val gb = 1024L * 1024L * 1024L
+        return DeviceHardwareSnapshot(
+            manufacturer = "TestOEM",
+            model = "TestPhone",
+            deviceName = "TestOEM TestPhone",
+            androidVersion = "16",
+            apiLevel = 36,
+            cpuArchitecture = "arm64-v8a",
+            supportedAbis = listOf("arm64-v8a"),
+            cpuCores = 8,
+            totalPhysicalRamBytes = 8L * gb,
+            availablePhysicalRamBytes = 4L * gb,
+            appRamUsedBytes = 128L * 1024L * 1024L,
+            totalStorageBytes = 64L * gb,
+            freeStorageBytes = 20L * gb,
+            downloadedModelsStorageBytes = 0L,
+            gpuRenderer = "Adreno",
+            gpuVendor = "Qualcomm",
+            hasVulkanSupport = true,
+            vulkanHardwareLevel = 1,
+            hasOpenClHint = true,
+            supportedBackends = listOf(InferenceBackendCapability.LLAMA_CPP, InferenceBackendCapability.CPU),
+            thermalStatus = ThermalCondition.NONE,
+            batteryLevelPercent = 90,
+            isCharging = true,
+            batteryTemperatureC = 31f,
+            isLowMemorySystemFlag = false
+        )
     }
 }

@@ -534,17 +534,28 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 inferenceState = inferenceState,
                                 offlineMode = prefs.offlineMode,
                                 evaluateLocalCompatibility = viewModel::evaluateDownloadedCompatibility,
+                                onSelectSource = viewModel::setDiscoverySource,
                                 onUpdateQuery = viewModel::updateSearchQuery,
                                 onSearch = viewModel::searchModels,
+                                onLoadMore = viewModel::loadMoreModels,
                                 onInspectModel = viewModel::inspectModel,
+                                onSelectRuntimeFile = viewModel::selectModelRuntimeFile,
                                 onDismissDetail = viewModel::dismissModelDetail,
                                 onDownloadModel = viewModel::downloadModel,
+                                onUpdateOllamaInput = viewModel::updateOllamaInput,
+                                onLookupOllama = viewModel::lookupOllamaModel,
+                                onDownloadOllama = viewModel::downloadOllamaModel,
                                 onPauseDownload = viewModel::pauseDownload,
                                 onResumeDownload = viewModel::resumeDownload,
                                 onCancelDownload = viewModel::cancelDownload,
                                 onLoadModel = viewModel::loadModel,
                                 onUnloadModel = viewModel::unloadActiveModel,
-                                onDeleteModel = viewModel::deleteDownloadedModel
+                                onDeleteModel = viewModel::deleteDownloadedModel,
+                                availableRamBytes = hardware.availablePhysicalRamBytes,
+                                totalRamBytes = hardware.totalPhysicalRamBytes,
+                                onDismissRuntimeError = viewModel::clearInferenceError,
+                                onDismissSearchError = viewModel::clearSearchError,
+                                onDismissOllamaError = viewModel::clearOllamaError
                             )
                         }
                         composable<AgentModeRoute> {
@@ -673,7 +684,7 @@ private fun ModelLoadingPopup(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = model?.displayName ?: "Initializing LiteRT-LM…",
+                    text = model?.displayName ?: "Initializing local engine…",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Center,
@@ -682,7 +693,7 @@ private fun ModelLoadingPopup(
                 )
                 val subtitle = buildString {
                     model?.let {
-                        append("${String.format("%.1f", it.parameterBillions)}B · ${it.quantization}")
+                        append("${ModelCompatibilityManager.formatParamsOrUnknown(it.parameterBillions.takeIf { p -> p > 0.0 })} · ${it.quantization}")
                     }
                     inferenceState.activeBackend?.let {
                         if (isNotEmpty()) append(" · ")
@@ -710,7 +721,7 @@ private fun ModelLoadingPopup(
                     trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
                 )
                 Text(
-                    text = "Preparing weights and KV cache on device…",
+                    text = inferenceState.loadingStatusText ?: "Preparing weights and KV cache on device…",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

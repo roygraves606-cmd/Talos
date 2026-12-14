@@ -99,6 +99,7 @@ import com.example.data.local.DownloadedModelEntity
 import com.example.hardware.InferenceBackendCapability
 import com.example.hardware.ModelCompatibilityManager
 import com.example.inference.InferenceRuntimeState
+import com.example.inference.ThinkTagParser
 import com.example.ui.ChatUiState
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusDotPill
@@ -132,8 +133,9 @@ fun AiChatScreen(
     var altGreetingIdx by remember(chatState.activeConversationId) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, chatState.streamingReply.length, chatState.activeConversationId) {
-        val total = messages.size + if (chatState.streamingReply.isNotEmpty()) 1 else 0
+    LaunchedEffect(messages.size, chatState.streamingReply.length, inferenceState.isGenerating, chatState.activeConversationId) {
+        val showStreamingItem = inferenceState.isGenerating || chatState.streamingReply.isNotEmpty()
+        val total = messages.size + if (showStreamingItem) 1 else 0
         if (total > 0) {
             listState.animateScrollToItem(total - 1)
         }
@@ -362,7 +364,7 @@ fun AiChatScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Load a downloaded .litertlm model to chat offline.",
+                        "Load a downloaded .litertlm or .gguf model to chat offline.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
@@ -379,9 +381,33 @@ fun AiChatScreen(
             }
         }
 
+        AnimatedVisibility(
+            visible = !inferenceState.thermalWarning.isNullOrBlank(),
+            enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+            exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+        ) {
+            inferenceState.thermalWarning?.let { warn ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                ) {
+                    Text(
+                        text = warn,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+        }
+
         // Chat Transcript or Minimal Empty State with smooth fade transition
         AnimatedContent(
-            targetState = messages.isEmpty() && chatState.streamingReply.isEmpty(),
+            targetState = messages.isEmpty() && chatState.streamingReply.isEmpty() && !inferenceState.isGenerating,
             transitionSpec = {
                 fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(160))
             },
@@ -541,8 +567,40 @@ fun AiChatScreen(
                                         )
                                     }
                                 }
+                                val parsedMsg = remember(msg.id, msg.content) {
+                                    ThinkTagParser.parse(msg.content)
+                                }
+                                var showThinking by remember(msg.id) { mutableStateOf(false) }
+                                if (!parsedMsg.thinkingText.isNullOrBlank()) {
+                                    Surface(
+                                        onClick = { showThinking = !showThinking },
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = if (showThinking) "Hide reasoning" else "Show reasoning",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (showThinking) {
+                                                Text(
+                                                    text = parsedMsg.thinkingText,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 Text(
-                                    text = msg.content,
+                                    text = parsedMsg.visibleText.ifBlank { parsedMsg.thinkingText.orEmpty() },
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -611,8 +669,9 @@ fun AiChatScreen(
                         }
                     }
 
-                    if (chatState.streamingReply.isNotEmpty()) {
+                    if (inferenceState.isGenerating || chatState.streamingReply.isNotEmpty()) {
                         item(key = "streaming_reply_item") {
+                            val parsedStream = ThinkTagParser.parse(chatState.streamingReply)
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceContainer,
                                 shape = RoundedCornerShape(16.dp),
@@ -621,22 +680,45 @@ fun AiChatScreen(
                                     .fillMaxWidth()
                                     .animateItem(fadeInSpec = tween(200), fadeOutSpec = tween(150))
                                     .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow))
+                                    .testTag("chat_streaming_bubble")
                             ) {
                                 Column(
                                     modifier = Modifier.padding(14.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text(
-                                        text = "Generating locally…",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        text = chatState.streamingReply,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = when {
+                                                chatState.streamingReply.isEmpty() -> "Preparing prompt & generating…"
+                                                parsedStream.isThinkingInProgress -> "Thinking locally…"
+                                                else -> "Generating locally…"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    if (parsedStream.isThinkingInProgress && !parsedStream.thinkingText.isNullOrBlank()) {
+                                        Text(
+                                            text = parsedStream.thinkingText.takeLast(240),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else if (parsedStream.visibleText.isNotEmpty()) {
+                                        Text(
+                                            text = parsedStream.visibleText,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -773,12 +855,12 @@ fun AiChatScreen(
     }
 
     if (showSamplerDialog) {
-        var sysPrompt by remember { mutableStateOf(chatState.systemPrompt) }
-        var userPersona by remember { mutableStateOf(activeConversation?.userPersonaName ?: "User") }
-        var temp by remember { mutableDoubleStateOf(chatState.temperature) }
-        var topP by remember { mutableDoubleStateOf(chatState.topP) }
-        var topK by remember { mutableIntStateOf(chatState.topK) }
-        var ctx by remember { mutableIntStateOf(chatState.contextLength) }
+        var sysPrompt by remember(showSamplerDialog, chatState.systemPrompt) { mutableStateOf(chatState.systemPrompt) }
+        var userPersona by remember(showSamplerDialog, activeConversation?.userPersonaName) { mutableStateOf(activeConversation?.userPersonaName ?: "User") }
+        var temp by remember(showSamplerDialog, chatState.temperature) { mutableDoubleStateOf(chatState.temperature.coerceIn(0.0, 1.5)) }
+        var topP by remember(showSamplerDialog, chatState.topP) { mutableDoubleStateOf(chatState.topP.coerceIn(0.1, 1.0)) }
+        var topK by remember(showSamplerDialog, chatState.topK) { mutableIntStateOf(chatState.topK.coerceIn(1, 80)) }
+        var ctx by remember(showSamplerDialog, chatState.contextLength) { mutableIntStateOf(chatState.contextLength.coerceIn(1024, 4096)) }
 
         AlertDialog(
             onDismissRequest = { showSamplerDialog = false },
@@ -808,7 +890,7 @@ fun AiChatScreen(
                     Text("Top-K: $topK", style = MaterialTheme.typography.labelMedium)
                     Slider(value = topK.toFloat(), onValueChange = { topK = it.toInt() }, valueRange = 1f..80f)
                     Text("Context Window: $ctx tokens", style = MaterialTheme.typography.labelMedium)
-                    Slider(value = ctx.toFloat(), onValueChange = { ctx = (it.toInt() / 512) * 512 }, valueRange = 1024f..8192f)
+                    Slider(value = ctx.toFloat(), onValueChange = { ctx = (it.toInt() / 512) * 512 }, valueRange = 1024f..4096f)
                 }
             },
             confirmButton = {
@@ -832,7 +914,7 @@ fun AiChatScreen(
             title = { Text("Switch Local Model") },
             text = {
                 if (downloadedModels.isEmpty()) {
-                    Text("No downloaded .litertlm models yet. Browse Hugging Face Hub in Models.")
+                    Text("No downloaded .litertlm or .gguf models yet. Browse Hugging Face Hub in Models.")
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         downloadedModels.forEach { m ->

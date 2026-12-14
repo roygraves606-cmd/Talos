@@ -109,7 +109,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `localhost mcp server binds to loopback, enforces auth token, and enforces confirmation gates`() = runBlocking {
+    fun `in-process mcp transport serves tool calls, enforces session auth token, and enforces confirmation gates`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val app = context.applicationContext as LocalMindApplication
 
@@ -117,20 +117,24 @@ class ExampleRobolectricTest {
         assertTrue(res.success)
         assertTrue(res.output.contains("Physical RAM:"))
         val deviceStatus = app.mcpServerManager.statuses.value.first { it.serverId == "device_mcp" }
-        assertTrue(deviceStatus.endpointUrl.startsWith("http://127.0.0.1:"))
+        assertEquals("in-process://device_mcp", deviceStatus.endpointUrl)
 
-        // Unauthorized request without token must be rejected with HTTP 401
-        val client = okhttp3.OkHttpClient()
-        val unauthReq = okhttp3.Request.Builder()
-            .url(deviceStatus.endpointUrl)
-            .post(
-                """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
-                    .toRequestBody("application/json".toMediaType())
-            )
-            .build()
-        client.newCall(unauthReq).execute().use { resp ->
-            assertEquals(401, resp.code)
-        }
+        // Unauthorized JSON-RPC request with wrong session token must be rejected with -32001
+        val deviceServer = AndroidDeviceMcpServer(
+            hardwareDetector = app.hardwareDetector,
+            inferenceEngine = app.inferenceEngine,
+            modelsDir = context.filesDir
+        )
+        val transport = com.example.mcp.InProcessMcpTransport(
+            server = deviceServer,
+            onLog = { _, _ -> },
+            dispatchCall = { tool, args, confirmed -> deviceServer.callTool(tool, args, confirmed) }
+        )
+        transport.start()
+        val unauthResp = transport.handleJsonRpc("wrong-token", """{"jsonrpc":"2.0","id":1,"method":"ping"}""")
+        assertTrue("Expected -32001 unauthorized error, got: $unauthResp", unauthResp.contains("-32001"))
+        val authResp = transport.handleJsonRpc(transport.authToken(), """{"jsonrpc":"2.0","id":1,"method":"ping"}""")
+        assertTrue("Expected ok ping response, got: $authResp", authResp.contains(""""status":"ok""""))
 
         // Code execution requires confirmation first, then executes when confirmed=true
         val gated = app.mcpServerManager.callToolViaLoopbackMcp(

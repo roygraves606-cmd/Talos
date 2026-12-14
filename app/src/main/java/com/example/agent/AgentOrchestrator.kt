@@ -10,8 +10,11 @@ import com.example.hardware.DeviceHardwareDetector
 import com.example.hardware.ModelCompatibilityManager
 import com.example.hardware.ModelSpecForCompatibility
 import com.example.hardware.RuntimeFormatSupport
+import com.example.inference.DetectedModelFormat
 import com.example.inference.InferenceSamplerSettings
 import com.example.inference.LiteRtLmInferenceEngine
+import com.example.inference.ModelHeaderDetector
+import com.example.inference.ThinkTagParser
 import com.example.mcp.LocalMcpServerManager
 import com.example.mcp.McpToolDescriptor
 import com.example.service.LocalInferenceService
@@ -133,7 +136,8 @@ internal object AgentActionParser {
     }
 
     fun parseAgentAction(raw: String, allowPlainTextFinal: Boolean = false): AgentDecision {
-        val cleaned = stripMarkdownFences(raw)
+        val withoutThink = ThinkTagParser.stripThinkingForToolParsing(raw)
+        val cleaned = stripMarkdownFences(withoutThink)
         val candidates = extractBalancedJsonObjects(cleaned)
 
         for (candidate in candidates) {
@@ -354,6 +358,7 @@ class AgentOrchestrator(
             val preferred = prefs.activeModelRepoId?.let { id -> downloaded.firstOrNull { it.repoId == id } }
             val candidate = preferred
                 ?: downloaded.firstOrNull { m ->
+                    val detectedFmt = detectRuntimeFormatForDownloaded(m.localPath, m.fileName)
                     val r = compatibilityManager.evaluate(
                         ModelSpecForCompatibility(
                             modelId = m.repoId,
@@ -363,7 +368,7 @@ class AgentOrchestrator(
                             quantization = m.quantization,
                             weightSizeBytes = m.fileSizeBytes,
                             contextLength = prefs.defaultContextLength,
-                            runtimeFormat = RuntimeFormatSupport.LITERT_LM,
+                            runtimeFormat = detectedFmt,
                             primaryArtifactName = m.fileName,
                             requiresConversion = false,
                             supportsGpuBackend = m.supportsGpu
@@ -377,7 +382,7 @@ class AgentOrchestrator(
                 ?: downloaded.firstOrNull()
 
             if (candidate == null) {
-                val msg = "No local .litertlm model downloaded yet. Download a model in Models first."
+                val msg = "No local .litertlm or .gguf model downloaded yet. Download a model in Models first."
                 updateLastStep("error", output = msg)
                 _state.update {
                     it.copy(status = AgentRunStatus.FAILED, errorMessage = msg, logs = it.logs + msg)
@@ -386,7 +391,7 @@ class AgentOrchestrator(
                 return false
             }
 
-            addLog("Auto-loading local model ${candidate.displayName} on fast CPU...")
+            addLog("Auto-loading local model ${candidate.displayName}...")
             updateLastStep("running", output = "Loading ${candidate.displayName}...")
             val loadRes = inferenceEngine.loadModel(
                 model = candidate,
@@ -410,6 +415,7 @@ class AgentOrchestrator(
             activeModel = candidate
         }
 
+        val activeFormat = detectRuntimeFormatForDownloaded(activeModel.localPath, activeModel.fileName)
         val compat = compatibilityManager.evaluate(
             model = ModelSpecForCompatibility(
                 modelId = activeModel.repoId,
@@ -419,7 +425,7 @@ class AgentOrchestrator(
                 quantization = activeModel.quantization,
                 weightSizeBytes = activeModel.fileSizeBytes,
                 contextLength = prefs.defaultContextLength,
-                runtimeFormat = RuntimeFormatSupport.LITERT_LM,
+                runtimeFormat = activeFormat,
                 primaryArtifactName = activeModel.fileName,
                 requiresConversion = false,
                 supportsGpuBackend = activeModel.supportsGpu
@@ -440,10 +446,10 @@ class AgentOrchestrator(
         // Start foreground service ONLY after model & hardware pre-flight succeed
         LocalInferenceService.start(context, "LocalMind Agent", "Starting local MCP tools...")
 
-        // 2. Start required local MCP servers
+        // 2. Start required local MCP servers (isolated so one disabled/failed server never blocks others)
         val requiredServers = AgentActionParser.inferRequiredServers(userPrompt, prefs.offlineMode)
         addStep(2, "Start Local MCP Tools", status = "running", input = requiredServers.joinToString())
-        val serverStartRes = mcpManager.startRequiredServers(requiredServers)
+        val serverStartRes = mcpManager.startRequiredServersWithReport(requiredServers)
         if (serverStartRes.isFailure) {
             val err = serverStartRes.exceptionOrNull()?.message ?: "Failed to start local MCP servers."
             updateLastStep("error", output = err)
@@ -451,9 +457,17 @@ class AgentOrchestrator(
             persistCurrentTask()
             return true
         }
-        val registeredTools = serverStartRes.getOrThrow()
-        updateLastStep("done", output = "Ready: ${requiredServers.size} MCP servers (${registeredTools.size} tools)")
-        addLog("Registered ${registeredTools.size} local MCP tools.")
+        val report = serverStartRes.getOrThrow()
+        val registeredTools = report.readyTools
+        report.warnings.forEach { warn -> addLog("MCP warning: $warn") }
+        val stepSummary = buildString {
+            append("Ready: ${report.readyServerIds.size}/${requiredServers.size} MCP servers (${registeredTools.size} tools, in-process)")
+            if (report.warnings.isNotEmpty()) {
+                append(" · ${report.warnings.size} skipped")
+            }
+        }
+        updateLastStep("done", output = stepSummary)
+        addLog("Registered ${registeredTools.size} in-process MCP tools from ${report.readyServerIds.joinToString()}.")
 
         // 3. Autonomous Tool-Calling Loop with bounded history & loop detection
         _state.update { it.copy(status = AgentRunStatus.RUNNING) }
@@ -639,6 +653,22 @@ class AgentOrchestrator(
         }
         persistCurrentTask()
         return true
+    }
+
+    private fun detectRuntimeFormatForDownloaded(localPath: String, fileName: String): RuntimeFormatSupport {
+        val file = File(localPath)
+        if (file.exists() && file.isFile) {
+            return when (ModelHeaderDetector.detect(file)) {
+                DetectedModelFormat.Gguf -> RuntimeFormatSupport.GGUF
+                DetectedModelFormat.LiteRtLm -> RuntimeFormatSupport.LITERT_LM
+                is DetectedModelFormat.Unsupported -> RuntimeFormatSupport.UNSUPPORTED
+            }
+        }
+        return when {
+            fileName.endsWith(".gguf", ignoreCase = true) -> RuntimeFormatSupport.GGUF
+            fileName.endsWith(".litertlm", ignoreCase = true) -> RuntimeFormatSupport.LITERT_LM
+            else -> RuntimeFormatSupport.UNSUPPORTED
+        }
     }
 
     private fun snapshotWorkspaceFiles(): Map<String, Long> {

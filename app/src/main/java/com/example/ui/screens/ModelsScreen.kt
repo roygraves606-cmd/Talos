@@ -30,20 +30,23 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -54,7 +57,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -72,6 +74,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.DownloadHistoryEntity
@@ -80,14 +83,20 @@ import com.example.hardware.CompatibilityReport
 import com.example.hardware.InferenceBackendCapability
 import com.example.hardware.ModelCompatibilityManager
 import com.example.huggingface.HfDiscoveredModel
+import com.example.huggingface.HfRepoFile
 import com.example.huggingface.ModelDownloadWorker
+import com.example.huggingface.ModelFamilyFilter
 import com.example.huggingface.ModelSearchQuery
+import com.example.huggingface.ModelSortOption
+import com.example.huggingface.OllamaModelPreview
 import com.example.huggingface.ParamSizeFilter
 import com.example.inference.InferenceRuntimeState
+import com.example.ui.ModelDiscoverySource
 import com.example.ui.ModelsDiscoveryUiState
 import com.example.ui.components.CompatibilityTierBadge
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusDotPill
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -98,24 +107,35 @@ fun ModelsScreen(
     inferenceState: InferenceRuntimeState,
     offlineMode: Boolean,
     evaluateLocalCompatibility: (DownloadedModelEntity) -> CompatibilityReport,
+    onSelectSource: (ModelDiscoverySource) -> Unit = {},
     onUpdateQuery: ((ModelSearchQuery) -> ModelSearchQuery) -> Unit,
-    onSearch: () -> Unit,
+    onSearch: (Boolean) -> Unit,
+    onLoadMore: () -> Unit,
     onInspectModel: (HfDiscoveredModel) -> Unit,
+    onSelectRuntimeFile: (HfDiscoveredModel, HfRepoFile) -> Unit,
     onDismissDetail: () -> Unit,
     onDownloadModel: (HfDiscoveredModel) -> Unit,
+    onUpdateOllamaInput: (String) -> Unit = {},
+    onLookupOllama: (Boolean) -> Unit = {},
+    onDownloadOllama: (OllamaModelPreview) -> Unit = {},
     onPauseDownload: (DownloadHistoryEntity) -> Unit,
     onResumeDownload: (DownloadHistoryEntity) -> Unit,
     onCancelDownload: (DownloadHistoryEntity) -> Unit,
     onLoadModel: (DownloadedModelEntity, InferenceBackendCapability?) -> Unit,
     onUnloadModel: () -> Unit,
-    onDeleteModel: (DownloadedModelEntity) -> Unit
+    onDeleteModel: (DownloadedModelEntity) -> Unit,
+    availableRamBytes: Long = 0L,
+    totalRamBytes: Long = 0L,
+    onDismissRuntimeError: () -> Unit = {},
+    onDismissSearchError: () -> Unit = {},
+    onDismissOllamaError: () -> Unit = {}
 ) {
     var showFilters by remember { mutableStateOf(false) }
     var pendingDeleteModel by remember { mutableStateOf<DownloadedModelEntity?>(null) }
 
     LaunchedEffect(Unit) {
-        if (discoveryState.results.isEmpty() && !discoveryState.isSearching && !offlineMode) {
-            onSearch()
+        if (discoveryState.results.isEmpty() && !discoveryState.isSearching) {
+            onSearch(false)
         }
     }
 
@@ -126,22 +146,38 @@ fun ModelsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Runtime load error / crash-recovery notice
-        if (!inferenceState.lastError.isNullOrBlank() || !inferenceState.memoryPressureWarning.isNullOrBlank()) {
-            item {
-                val msg = inferenceState.lastError ?: inferenceState.memoryPressureWarning.orEmpty()
+        // Dismissible runtime load error / thermal / memory-pressure notice
+        val runtimeNotice = inferenceState.lastError
+            ?: inferenceState.thermalWarning
+            ?: inferenceState.memoryPressureWarning
+        if (!runtimeNotice.isNullOrBlank()) {
+            item(key = "runtime_notice_banner") {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("runtime_error_banner")
                 ) {
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(14.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = runtimeNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onDismissRuntimeError,
+                            modifier = Modifier.testTag("dismiss_runtime_error_btn")
+                        ) {
+                            Text("Dismiss")
+                        }
+                    }
                 }
             }
         }
@@ -178,8 +214,10 @@ fun ModelsScreen(
         items(downloadedModels.distinctBy { it.repoId }, key = { "local_${it.repoId}" }) { model ->
             val isLoaded = inferenceState.activeModel?.repoId == model.repoId && inferenceState.isReady
             val isLoadingThis = inferenceState.isLoading && inferenceState.activeModel?.repoId == model.repoId
-            val compat = remember(model.repoId, model.fileSizeBytes) { evaluateLocalCompatibility(model) }
-            val ramRatio = if (compat.availablePhysicalRamBytes > 0L) {
+            val compat = remember(model.repoId, model.fileSizeBytes, availableRamBytes, totalRamBytes) {
+                evaluateLocalCompatibility(model)
+            }
+            val ramRatio = if (compat.availablePhysicalRamBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
                 (compat.estimatedTotalRuntimeRamBytes.toFloat() / compat.availablePhysicalRamBytes.toFloat()).coerceIn(0f, 1f)
             } else 0f
 
@@ -202,7 +240,6 @@ fun ModelsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Header row: Name + Compatibility Badge
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -231,15 +268,14 @@ fun ModelsScreen(
                         CompatibilityTierBadge(compat.tier)
                     }
 
-                    // Spec Chips
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         ModelSpecTag(model.architecture)
-                        ModelSpecTag("${String.format("%.1f", model.parameterBillions)}B")
+                        ModelSpecTag(ModelCompatibilityManager.formatParamsOrUnknown(model.parameterBillions))
                         ModelSpecTag(model.quantization)
-                        ModelSpecTag(ModelCompatibilityManager.formatBytes(model.fileSizeBytes))
+                        ModelSpecTag(ModelCompatibilityManager.formatModelSizeOrUnknown(model.fileSizeBytes))
                         if (isLoaded) {
                             StatusDotPill(
                                 label = "Active · ${inferenceState.activeBackend?.name ?: "CPU"}",
@@ -250,7 +286,6 @@ fun ModelsScreen(
                         }
                     }
 
-                    // Memory Fit Bar
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -268,7 +303,11 @@ fun ModelsScreen(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = "Est. RAM ${ModelCompatibilityManager.formatBytes(compat.estimatedTotalRuntimeRamBytes)}",
+                                    text = if (compat.estimatedTotalRuntimeRamBytes > 0L) {
+                                        "Est. RAM ${ModelCompatibilityManager.formatBytes(compat.estimatedTotalRuntimeRamBytes)}"
+                                    } else {
+                                        "Est. RAM Unknown"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -291,7 +330,14 @@ fun ModelsScreen(
                         )
                     }
 
-                    // Actions
+                    if (!compat.canRunOnDevice && compat.reasons.isNotEmpty()) {
+                        Text(
+                            text = compat.reasons.first(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -325,7 +371,11 @@ fun ModelsScreen(
                                     )
                                     Spacer(Modifier.width(8.dp))
                                 }
-                                Text(if (isLoadingThis) "Loading…" else "Load")
+                                Text(
+                                    text = if (isLoadingThis) (inferenceState.loadingStatusText ?: "Loading…") else "Load",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             if (model.supportsGpu) {
                                 OutlinedButton(
@@ -400,8 +450,13 @@ fun ModelsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val totalLabel = if (item.totalBytes > 0L) {
+                                ModelCompatibilityManager.formatModelSizeOrUnknown(item.totalBytes)
+                            } else {
+                                "Unknown"
+                            }
                             Text(
-                                "${ModelCompatibilityManager.formatBytes(item.downloadedBytes)} / ${ModelCompatibilityManager.formatBytes(item.totalBytes)}",
+                                "${ModelCompatibilityManager.formatBytes(item.downloadedBytes)} / $totalLabel",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -431,9 +486,80 @@ fun ModelsScreen(
             }
         }
 
-        // Hugging Face Hub Discovery Header & Pill Search Bar
+        // Model Discovery Header + Source Switcher (Hugging Face / Ollama Library)
         item {
-            SectionHeader("Hugging Face Discovery")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SectionHeader(
+                    if (discoveryState.activeSource == ModelDiscoverySource.OLLAMA) {
+                        "Ollama Library"
+                    } else {
+                        "Hugging Face Discovery"
+                    }
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (discoveryState.activeSource == ModelDiscoverySource.HUGGING_FACE && discoveryState.fromCache) {
+                        ModelSpecTag("Cached")
+                    }
+                    IconButton(
+                        onClick = {
+                            if (discoveryState.activeSource == ModelDiscoverySource.OLLAMA) {
+                                onLookupOllama(true)
+                            } else {
+                                onSearch(true)
+                            }
+                        },
+                        enabled = if (discoveryState.activeSource == ModelDiscoverySource.OLLAMA) {
+                            !discoveryState.isLoadingOllama && !offlineMode && discoveryState.ollamaInput.isNotBlank()
+                        } else {
+                            !discoveryState.isSearching && !offlineMode
+                        },
+                        modifier = Modifier.testTag("hf_refresh_button")
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Refresh Models",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+            ) {
+                ModelDiscoverySource.entries.forEach { source ->
+                    FilterChip(
+                        selected = discoveryState.activeSource == source,
+                        onClick = { onSelectSource(source) },
+                        label = { Text(source.label) },
+                        modifier = Modifier.testTag("source_chip_${source.name.lowercase(Locale.US)}")
+                    )
+                }
+            }
+
+            if (discoveryState.activeSource == ModelDiscoverySource.OLLAMA) {
+                OllamaSourcePanel(
+                    discoveryState = discoveryState,
+                    offlineMode = offlineMode,
+                    onUpdateOllamaInput = onUpdateOllamaInput,
+                    onLookupOllama = onLookupOllama,
+                    onDownloadOllama = onDownloadOllama,
+                    onDismissOllamaError = onDismissOllamaError
+                )
+            }
+        }
+
+        if (discoveryState.activeSource == ModelDiscoverySource.HUGGING_FACE) {
+        // Hugging Face Search Bar, Family Chips & Sort Bar
+        item {
+
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(28.dp),
@@ -451,11 +577,13 @@ fun ModelsScreen(
                         onValueChange = { txt -> onUpdateQuery { it.copy(query = txt) } },
                         placeholder = {
                             Text(
-                                "Search gemma, qwen, litert...",
+                                "Search Llama, Qwen, Gemma, Ministral, GGUF...",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { onSearch(false) }),
                         colors = TextFieldDefaults.colors(
                             focusedContainerColor = Color.Transparent,
                             unfocusedContainerColor = Color.Transparent,
@@ -468,7 +596,7 @@ fun ModelsScreen(
                             .testTag("hf_search_input")
                     )
                     Surface(
-                        onClick = onSearch,
+                        onClick = { onSearch(false) },
                         enabled = !discoveryState.isSearching && !offlineMode,
                         shape = CircleShape,
                         color = if (!offlineMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -490,30 +618,68 @@ fun ModelsScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            // Model Family Chips
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.testTag("hf_family_chips")
+            ) {
+                items(ModelFamilyFilter.entries) { family ->
+                    FilterChip(
+                        selected = discoveryState.query.familyFilter == family,
+                        onClick = {
+                            onUpdateQuery { it.copy(familyFilter = family) }
+                            onSearch(false)
+                        },
+                        label = { Text(family.label) },
+                        modifier = Modifier.testTag("family_chip_${family.name.lowercase(Locale.US)}")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Sort Chips + Separate Uncensored Toggle + More Filters Toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(
-                        checked = discoveryState.query.liteRtLmOnly,
-                        onCheckedChange = { checked ->
-                            onUpdateQuery { it.copy(liteRtLmOnly = checked) }
-                            if (!offlineMode) onSearch()
-                        }
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "LiteRT-LM (.litertlm) only",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("hf_sort_chips")
+                ) {
+                    item(key = "uncensored_toggle_chip") {
+                        FilterChip(
+                            selected = discoveryState.query.uncensoredOnly,
+                            onClick = {
+                                onUpdateQuery { it.copy(uncensoredOnly = !it.uncensoredOnly) }
+                                onSearch(false)
+                            },
+                            label = { Text("Uncensored") },
+                            modifier = Modifier.testTag("hf_uncensored_chip")
+                        )
+                    }
+                    items(ModelSortOption.entries) { sort ->
+                        FilterChip(
+                            selected = discoveryState.query.sortOption == sort,
+                            onClick = {
+                                onUpdateQuery { it.copy(sortOption = sort) }
+                                onSearch(false)
+                            },
+                            label = { Text(sort.label) },
+                            modifier = Modifier.testTag("sort_chip_${sort.name.lowercase(Locale.US)}")
+                        )
+                    }
                 }
-                TextButton(onClick = { showFilters = !showFilters }) {
+                TextButton(
+                    onClick = { showFilters = !showFilters },
+                    modifier = Modifier.testTag("hf_toggle_filters_btn")
+                ) {
                     Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (showFilters) "Hide Filters" else "Filters")
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (showFilters) "Hide" else "Filters")
                 }
             }
 
@@ -538,7 +704,7 @@ fun ModelsScreen(
                                     selected = discoveryState.query.paramSizeFilter == size,
                                     onClick = {
                                         onUpdateQuery { it.copy(paramSizeFilter = size) }
-                                        if (!offlineMode) onSearch()
+                                        onSearch(false)
                                     },
                                     label = { Text(size.label) }
                                 )
@@ -548,14 +714,14 @@ fun ModelsScreen(
                             OutlinedTextField(
                                 value = discoveryState.query.architecture,
                                 onValueChange = { arch -> onUpdateQuery { it.copy(architecture = arch) } },
-                                label = { Text("Arch (Gemma, Qwen)") },
+                                label = { Text("Arch (Llama, Ministral)") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
                             OutlinedTextField(
                                 value = discoveryState.query.quantizationFilter,
                                 onValueChange = { q -> onUpdateQuery { it.copy(quantizationFilter = q) } },
-                                label = { Text("Quant (INT4, Q4)") },
+                                label = { Text("Quant (Q4_K_M, INT4)") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
@@ -590,7 +756,7 @@ fun ModelsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        "Offline Mode is active. Hub discovery and downloads are paused; installed models run 100% locally.",
+                        "Offline Mode is active. Live searches and downloads are paused; cached discovery results remain viewable.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp)
@@ -615,31 +781,61 @@ fun ModelsScreen(
         }
 
         discoveryState.searchError?.let { err ->
-            item {
+            item(key = "hf_search_error_banner") {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    Row(
+                        modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "Search error: $err",
+                            color = MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onDismissSearchError) {
+                            Text("Dismiss")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!discoveryState.isSearching && discoveryState.results.isEmpty() && discoveryState.searchError == null) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Text(
-                        "Search error: $err",
-                        color = MaterialTheme.colorScheme.onSurface,
+                        text = "No matching .litertlm or GGUF models found. Try adjusting search terms or filters.",
                         style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(14.dp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
                     )
                 }
             }
         }
 
-        // Editorial Discovery Model Cards
+        // Discovery Model Cards
         items(discoveryState.results.distinctBy { it.repoId }, key = { "hub_${it.repoId}" }) { model ->
             val compat = model.compatibility
             val org = model.repoId.substringBefore("/", missingDelimiterValue = "community")
             val shortName = model.repoId.substringAfter("/", missingDelimiterValue = model.displayName)
-            val ramRatio = if (compat != null && compat.availablePhysicalRamBytes > 0L) {
+            val ramRatio = if (compat != null && compat.availablePhysicalRamBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
                 (compat.estimatedTotalRuntimeRamBytes.toFloat() / compat.availablePhysicalRamBytes.toFloat()).coerceIn(0f, 1f)
             } else 0f
+            val ggufCount = model.files.count { it.isRunnableGguf }
+            val sizeLabel = ModelCompatibilityManager.formatModelSizeOrUnknown(model.selectedRuntimeFile?.sizeBytes)
+            val paramsLabel = ModelCompatibilityManager.formatParamsOrUnknown(model.parameterBillions)
 
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -653,12 +849,12 @@ fun ModelsScreen(
                         placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
                     )
                     .clickable { onInspectModel(model) }
+                    .testTag("hf_model_card_${model.repoId}")
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Header: Org + Title + Tier Badge
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -684,32 +880,43 @@ fun ModelsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (compat != null) {
+                        if (!model.isSupportedForDevice) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.testTag("unsupported_badge_${model.repoId}")
+                            ) {
+                                Text(
+                                    text = "Unsupported",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        } else if (compat != null) {
                             CompatibilityTierBadge(compat.tier)
                         }
                     }
 
-                    // Spec Tag Strip
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         ModelSpecTag(model.architecture)
-                        ModelSpecTag("${String.format("%.1f", model.parameterBillions)}B")
-                        ModelSpecTag(model.quantization)
-                        model.selectedRuntimeFile?.let { f ->
-                            ModelSpecTag(ModelCompatibilityManager.formatBytes(f.sizeBytes))
-                        }
+                        ModelSpecTag("Params: $paramsLabel")
+                        ModelSpecTag(
+                            if (ggufCount > 1) "${model.quantization} · $ggufCount quants" else model.quantization
+                        )
+                        ModelSpecTag("Size: $sizeLabel")
                         model.contextLength?.let { ctx ->
                             ModelSpecTag("Ctx $ctx")
                         }
                         ModelSpecTag(model.runtimeFormat.label)
-                        if (model.isGated) {
-                            ModelSpecTag("Gated")
-                        }
+                        ModelSpecTag(model.gatedStatus)
                     }
 
-                    // Memory Fit Bar & Summary
                     if (compat != null) {
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(
@@ -718,12 +925,16 @@ fun ModelsScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Est. Runtime RAM: ${ModelCompatibilityManager.formatBytes(compat.estimatedTotalRuntimeRamBytes)}",
+                                    text = if (compat.estimatedTotalRuntimeRamBytes > 0L) {
+                                        "Est. Runtime RAM: ${ModelCompatibilityManager.formatBytes(compat.estimatedTotalRuntimeRamBytes)}"
+                                    } else {
+                                        "Est. Runtime RAM: Unknown"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    text = model.license,
+                                    text = "License: ${model.license}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -743,12 +954,50 @@ fun ModelsScreen(
                         }
                     }
 
-                    val noteText = model.conversionExplanation ?: compat?.reasons?.firstOrNull()
+                    val selectableCardFiles = remember(model.repoId, model.files) {
+                        model.files.filter { it.isRunnableGguf || it.isRunnableLiteRtLm }
+                    }
+                    if (selectableCardFiles.size > 1) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Choose Quantization (${selectableCardFiles.size} fit this phone)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(selectableCardFiles, key = { "card_q_${model.repoId}_${it.fileName}" }) { quantFile ->
+                                    val isChosen = model.selectedRuntimeFile?.fileName == quantFile.fileName
+                                    val qName = quantFile.quantizationLabel ?: quantFile.formatLabel
+                                    val qSize = ModelCompatibilityManager.formatModelSizeOrUnknown(quantFile.sizeBytes)
+                                    FilterChip(
+                                        selected = isChosen,
+                                        onClick = { onSelectRuntimeFile(model, quantFile) },
+                                        label = { Text("$qName · $qSize") },
+                                        modifier = Modifier.testTag("card_quant_chip_${model.repoId}_${quantFile.fileName}")
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Downloads ${formatMetricCount(model.downloads)} · Likes ${formatMetricCount(model.likes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    val noteText = model.unsupportedReason ?: model.conversionExplanation ?: compat?.reasons?.firstOrNull()
                     if (!noteText.isNullOrBlank()) {
                         Text(
-                            text = noteText,
+                            text = if (!model.isSupportedForDevice) "Unsupported: $noteText" else noteText,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (!model.isSupportedForDevice) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -756,7 +1005,11 @@ fun ModelsScreen(
 
                     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
 
-                    // Action Row
+                    val showDownloadButton = !offlineMode &&
+                        model.isSupportedForDevice &&
+                        compat?.canDownload == true &&
+                        compat.canRunOnDevice &&
+                        model.selectedRuntimeFile != null
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -766,27 +1019,58 @@ fun ModelsScreen(
                             onClick = { onInspectModel(model) },
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.weight(0.9f)
+                            modifier = Modifier.weight(if (showDownloadButton) 0.9f else 1f)
                         ) {
-                            Text("Details")
+                            Text("Model Card")
                         }
-                        Button(
-                            onClick = { onDownloadModel(model) },
-                            enabled = !offlineMode && compat?.canDownload == true && model.selectedRuntimeFile != null,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier.weight(1.3f)
-                        ) {
-                            Icon(Icons.Default.Download, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Download")
+                        if (showDownloadButton) {
+                            Button(
+                                onClick = { onDownloadModel(model) },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .testTag("hf_download_btn_${model.repoId}")
+                            ) {
+                                Icon(Icons.Default.Download, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Download")
+                            }
                         }
                     }
                 }
             }
+        }
+
+        // Load More Pagination Footer
+        if (discoveryState.canLoadMore && !offlineMode) {
+            item {
+                OutlinedButton(
+                    onClick = onLoadMore,
+                    enabled = !discoveryState.isLoadingMore && !discoveryState.isSearching,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .testTag("hf_load_more_btn")
+                ) {
+                    if (discoveryState.isLoadingMore) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Loading More…")
+                    } else {
+                        Text("Load More Models")
+                    }
+                }
+            }
+        }
         }
     }
 
@@ -797,7 +1081,7 @@ fun ModelsScreen(
             title = { Text("Remove Model?") },
             text = {
                 Text(
-                    "Delete '${target.displayName}' (${ModelCompatibilityManager.formatBytes(target.fileSizeBytes)}) from device storage?",
+                    "Delete '${target.displayName}' (${ModelCompatibilityManager.formatModelSizeOrUnknown(target.fileSizeBytes)}) from device storage?",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -813,32 +1097,105 @@ fun ModelsScreen(
         )
     }
 
-    // Model Card & Repository Files Detail Dialog
+    // Model Card & Quantization / Repository Files Detail Dialog
     discoveryState.selectedModelDetail?.let { detail ->
+        val runnableGgufFiles = remember(detail.repoId, detail.files) {
+            detail.files.filter { it.isRunnableGguf }
+        }
+        val runnableLiteRtFiles = remember(detail.repoId, detail.files) {
+            detail.files.filter { it.isRunnableLiteRtLm }
+        }
+        val selectableArtifacts = runnableGgufFiles.ifEmpty { runnableLiteRtFiles }
+
         AlertDialog(
             onDismissRequest = onDismissDetail,
-            title = { Text(detail.repoId, style = MaterialTheme.typography.titleMedium) },
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(detail.repoId, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "${detail.author} · Downloads ${formatMetricCount(detail.downloads)} · Likes ${formatMetricCount(detail.likes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
             text = {
                 LazyColumn(
-                    modifier = Modifier.heightIn(max = 420.dp),
+                    modifier = Modifier
+                        .heightIn(max = 460.dp)
+                        .testTag("model_card_dialog_list"),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     item {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ModelSpecTag("Params: ${ModelCompatibilityManager.formatParamsOrUnknown(detail.parameterBillions)}")
+                            ModelSpecTag("Size: ${ModelCompatibilityManager.formatModelSizeOrUnknown(detail.selectedRuntimeFile?.sizeBytes)}")
+                            ModelSpecTag("License: ${detail.license}")
+                            ModelSpecTag(detail.gatedStatus)
+                            ModelSpecTag("Arch: ${detail.architecture}")
+                        }
+                        if (discoveryState.isInspectingDetail) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Text(
+                                    "Fetching file sizes and model card…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (detail.isGated) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Lock,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    "Gated repository (${detail.gatedStatus}): accept license on Hugging Face and set your token in Settings to download.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    item {
                         detail.compatibility?.let { c ->
                             CompatibilityTierBadge(c.tier)
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(6.dp))
                             Text(c.policyApplied, style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(4.dp))
-                            Text(
-                                "Weights: ${ModelCompatibilityManager.formatBytes(c.weightSizeBytes)} · KV Cache: ${ModelCompatibilityManager.formatBytes(c.estimatedKvCacheBytes)} · Overhead: ${ModelCompatibilityManager.formatBytes(c.estimatedRuntimeOverheadBytes)}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                "Total Est. RAM: ${ModelCompatibilityManager.formatBytes(c.estimatedTotalRuntimeRamBytes)} (Margin: ${ModelCompatibilityManager.formatBytes(c.recommendedSafetyMarginBytes)})",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            if (c.weightSizeBytes > 0L) {
+                                Text(
+                                    "Weights: ${ModelCompatibilityManager.formatModelSizeOrUnknown(c.weightSizeBytes)} · KV Cache: ${ModelCompatibilityManager.formatBytes(c.estimatedKvCacheBytes)} · Overhead: ${ModelCompatibilityManager.formatBytes(c.estimatedRuntimeOverheadBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    "Total Est. RAM: ${ModelCompatibilityManager.formatBytes(c.estimatedTotalRuntimeRamBytes)} (Margin: ${ModelCompatibilityManager.formatBytes(c.recommendedSafetyMarginBytes)})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            } else {
+                                Text(
+                                    "Download Size: Unknown · Est. RAM: Unknown",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             c.reasons.forEach { r ->
                                 Text("Blocked: $r", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
                             }
@@ -847,21 +1204,111 @@ fun ModelsScreen(
                             }
                         }
                     }
+
+                    if (selectableArtifacts.isNotEmpty()) {
+                        item {
+                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = if (runnableGgufFiles.isNotEmpty()) {
+                                    "GGUF Quantizations (${runnableGgufFiles.size})"
+                                } else {
+                                    "LiteRT-LM Bundles (${runnableLiteRtFiles.size})"
+                                },
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                        }
+                        items(selectableArtifacts.distinctBy { it.fileName }, key = { "quant_${it.fileName}" }) { artifact ->
+                            val isSelected = detail.selectedRuntimeFile?.fileName == artifact.fileName
+                            val quantName = artifact.quantizationLabel ?: artifact.formatLabel
+                            val artifactSize = ModelCompatibilityManager.formatModelSizeOrUnknown(artifact.sizeBytes)
+                            Surface(
+                                color = if (isSelected) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 0.75.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectRuntimeFile(detail, artifact) }
+                                    .testTag("quant_row_${artifact.fileName}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = quantName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = artifact.fileName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = artifactSize,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (isSelected) {
+                                            Icon(
+                                                Icons.Default.CheckCircle,
+                                                contentDescription = "Selected quantization",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (!detail.modelCardExcerpt.isNullOrBlank()) {
                         item {
                             HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                             Spacer(Modifier.height(6.dp))
                             Text("Model Card", style = MaterialTheme.typography.titleSmall)
                             Spacer(Modifier.height(4.dp))
-                            Text(detail.modelCardExcerpt, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                detail.modelCardExcerpt,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
+
                     item {
                         HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                         Spacer(Modifier.height(6.dp))
                         Text("Repository Files (${detail.files.size})", style = MaterialTheme.typography.titleSmall)
+                        if (detail.files.isEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "No files reported in repository.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                    items(detail.files.distinctBy { it.fileName }.take(25), key = { it.fileName }) { f ->
+                    items(detail.files.distinctBy { it.fileName }.take(40), key = { it.fileName }) { f ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -871,12 +1318,12 @@ fun ModelsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = if (f.isRunnableLiteRtLm || f.isRunnableGguf) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (f.isRunnableLiteRtLm || f.isRunnableGguf) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                "${f.formatLabel} · ${ModelCompatibilityManager.formatBytes(f.sizeBytes)}",
+                                "${f.formatLabel} · ${ModelCompatibilityManager.formatModelSizeOrUnknown(f.sizeBytes)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -885,20 +1332,324 @@ fun ModelsScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        onDownloadModel(detail)
-                        onDismissDetail()
-                    },
-                    enabled = !offlineMode && detail.compatibility?.canDownload == true && detail.selectedRuntimeFile != null
-                ) {
-                    Text("Download")
+                val canShowDialogDownload = !offlineMode &&
+                    detail.compatibility?.canDownload == true &&
+                    detail.compatibility.canRunOnDevice &&
+                    detail.selectedRuntimeFile != null
+                if (canShowDialogDownload) {
+                    Button(
+                        onClick = {
+                            onDownloadModel(detail)
+                            onDismissDetail()
+                        },
+                        modifier = Modifier.testTag("model_card_download_btn")
+                    ) {
+                        Text("Download")
+                    }
                 }
             },
             dismissButton = {
                 TextButton(onClick = onDismissDetail) { Text("Close") }
             }
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OllamaSourcePanel(
+    discoveryState: ModelsDiscoveryUiState,
+    offlineMode: Boolean,
+    onUpdateOllamaInput: (String) -> Unit,
+    onLookupOllama: (Boolean) -> Unit,
+    onDownloadOllama: (OllamaModelPreview) -> Unit,
+    onDismissOllamaError: () -> Unit = {}
+) {
+    var showFullLicense by remember(discoveryState.ollamaPreview?.reference) { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(28.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextField(
+                    value = discoveryState.ollamaInput,
+                    onValueChange = onUpdateOllamaInput,
+                    placeholder = {
+                        Text(
+                            "Exact name:tag (e.g. llama3.2:1b, qwen2.5:3b)",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { onLookupOllama(false) }),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("ollama_name_tag_input")
+                )
+                Surface(
+                    onClick = { onLookupOllama(false) },
+                    enabled = !discoveryState.isLoadingOllama && !offlineMode && discoveryState.ollamaInput.isNotBlank(),
+                    shape = CircleShape,
+                    color = if (!offlineMode && discoveryState.ollamaInput.isNotBlank()) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    modifier = Modifier
+                        .size(42.dp)
+                        .testTag("ollama_lookup_btn")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.Search,
+                            contentDescription = "Inspect Ollama Model",
+                            tint = if (!offlineMode && discoveryState.ollamaInput.isNotBlank()) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = "Fetches manifest from registry.ollama.ai/v2/library, shows layer size & licence first, then downloads the GGUF model layer with resume and SHA-256 verification.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (offlineMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    "Offline Mode is active. Connect online to inspect or pull models from registry.ollama.ai.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        }
+
+        if (discoveryState.isLoadingOllama) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(20.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(26.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+
+        discoveryState.ollamaError?.let { err ->
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismissOllamaError) {
+                        Text("Dismiss")
+                    }
+                }
+            }
+        }
+
+        discoveryState.ollamaPreview?.let { preview ->
+            val compat = preview.compatibility
+            val ramRatio = if (compat.availablePhysicalRamBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
+                (compat.estimatedTotalRuntimeRamBytes.toFloat() / compat.availablePhysicalRamBytes.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ollama_preview_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "registry.ollama.ai/v2/library",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = preview.reference,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        CompatibilityTierBadge(compat.tier)
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ModelSpecTag("Size: ${ModelCompatibilityManager.formatModelSizeOrUnknown(preview.sizeBytes)}")
+                        ModelSpecTag("License: ${preview.licenseSummary}")
+                        ModelSpecTag(preview.architecture)
+                        ModelSpecTag("Params: ${ModelCompatibilityManager.formatParamsOrUnknown(preview.parameterBillions)}")
+                        ModelSpecTag(preview.quantization)
+                        ModelSpecTag("SHA-256: ${preview.sha256Hex.take(12)}…")
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (compat.estimatedTotalRuntimeRamBytes > 0L) {
+                                    "Est. Runtime RAM: ${ModelCompatibilityManager.formatBytes(compat.estimatedTotalRuntimeRamBytes)}"
+                                } else {
+                                    "Est. Runtime RAM: Unknown"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${ModelCompatibilityManager.formatBytes(compat.availablePhysicalRamBytes)} free",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { ramRatio },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
+                                .clip(RoundedCornerShape(1.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            strokeCap = StrokeCap.Round
+                        )
+                    }
+
+                    if (!preview.licenseText.isNullOrBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Licence (${preview.licenseSummary})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                TextButton(onClick = { showFullLicense = !showFullLicense }) {
+                                    Text(if (showFullLicense) "Hide Licence" else "Read Licence")
+                                }
+                            }
+                            if (showFullLicense) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = preview.licenseText.take(2500),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (!compat.canDownload || !compat.canRunOnDevice) {
+                        compat.reasons.forEach { reason ->
+                            Text(
+                                text = "Does not fit this phone: $reason",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    } else if (!offlineMode) {
+                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                        Button(
+                            onClick = { onDownloadOllama(preview) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ollama_download_btn")
+                        ) {
+                            Icon(Icons.Default.Download, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Download (${ModelCompatibilityManager.formatModelSizeOrUnknown(preview.sizeBytes)})")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatMetricCount(value: Long): String {
+    return when {
+        value >= 1_000_000L -> String.format(Locale.US, "%.1fM", value / 1_000_000.0)
+        value >= 1_000L -> String.format(Locale.US, "%.1fK", value / 1_000.0)
+        else -> value.toString()
     }
 }
 

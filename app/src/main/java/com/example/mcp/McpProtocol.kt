@@ -57,7 +57,113 @@ interface LocalMcpServer {
 }
 
 /**
- * Real localhost-only (127.0.0.1) HTTP/JSON-RPC 2.0 MCP Server wrapper.
+ * Reliable in-process JSON-RPC 2.0 MCP transport.
+ * Avoids Android cleartext localhost restrictions, port collisions, socket startup races,
+ * and background network policies while preserving full JSON-RPC 2.0 protocol framing,
+ * per-session token validation, and structured Room audit logging.
+ */
+class InProcessMcpTransport(
+    private val server: LocalMcpServer,
+    private val onLog: (level: String, message: String) -> Unit,
+    private val dispatchCall: suspend (toolName: String, args: Map<String, String>, confirmed: Boolean) -> McpToolCallResult
+) {
+    private val running = AtomicBoolean(false)
+    private val sessionNonce: String = UUID.randomUUID().toString()
+    private val json = Json { ignoreUnknownKeys = true }
+
+    val endpointUrl: String
+        get() = if (running.get()) "in-process://${server.serverId}" else "stopped"
+
+    val isRunning: Boolean get() = running.get()
+
+    fun start(): String {
+        if (!running.getAndSet(true)) {
+            onLog("INFO", "Started ${server.displayName} via $endpointUrl")
+        }
+        return endpointUrl
+    }
+
+    fun stop() {
+        if (running.getAndSet(false)) {
+            onLog("INFO", "Stopped ${server.displayName}")
+        }
+    }
+
+    fun authToken(): String = sessionNonce
+
+    suspend fun handleJsonRpc(token: String, body: String): String {
+        if (!running.get()) {
+            return """{"jsonrpc":"2.0","error":{"code":-32002,"message":"Server ${server.serverId} is stopped"}}"""
+        }
+        if (token != sessionNonce) {
+            return """{"jsonrpc":"2.0","error":{"code":-32001,"message":"Unauthorized MCP token"}}"""
+        }
+        return try {
+            val obj = json.parseToJsonElement(body) as JsonObject
+            val id = obj["id"] ?: JsonPrimitive(1)
+            val method = (obj["method"] as? JsonPrimitive)?.content.orEmpty()
+            val params = obj["params"] as? JsonObject
+
+            when (method) {
+                "ping" -> buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("result", buildJsonObject {
+                        put("status", "ok")
+                        put("serverId", server.serverId)
+                        put("transport", "in-process")
+                    })
+                }.toString()
+
+                "tools/list" -> buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("result", buildJsonObject {
+                        put("tools", json.encodeToJsonElement(
+                            kotlinx.serialization.builtins.ListSerializer(McpToolDescriptor.serializer()),
+                            server.tools
+                        ))
+                    })
+                }.toString()
+
+                "tools/call" -> {
+                    val toolName = (params?.get("name") as? JsonPrimitive)?.content.orEmpty()
+                    val confirmed = (params?.get("confirmed") as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
+                    val argsObj = params?.get("arguments") as? JsonObject
+                    val argsMap = argsObj?.mapValues { (_, v) ->
+                        (v as? JsonPrimitive)?.content ?: v.toString()
+                    }.orEmpty()
+
+                    onLog("INFO", "JSON-RPC tools/call -> $toolName")
+                    val res = runCatching {
+                        dispatchCall(toolName, argsMap, confirmed)
+                    }.getOrElse { err ->
+                        onLog("ERROR", "Tool $toolName failed: ${err.message}")
+                        McpToolCallResult(false, "Tool execution error: ${err.message}")
+                    }
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put("result", buildJsonObject {
+                            put("success", res.success)
+                            put("isError", res.isError)
+                            put("output", res.output)
+                            res.requiresConfirmationPrompt?.let { put("requiresConfirmationPrompt", it) }
+                        })
+                    }.toString()
+                }
+
+                else -> """{"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"Method not found: $method"}}"""
+            }
+        } catch (e: Exception) {
+            onLog("ERROR", "Malformed MCP request: ${e.message}")
+            """{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: ${e.message}"}}"""
+        }
+    }
+}
+
+/**
+ * Legacy localhost-only (127.0.0.1) HTTP/JSON-RPC 2.0 MCP Server wrapper.
  * Strictly binds to InetAddress.getLoopbackAddress() (never 0.0.0.0) and requires
  * a per-session bearer token so external network hosts or apps cannot invoke tools.
  */
