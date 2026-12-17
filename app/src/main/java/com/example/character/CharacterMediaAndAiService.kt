@@ -152,7 +152,7 @@ class CharacterGeneratorService(
             }
         """.trimIndent()
 
-        val res = inferenceEngine.generateBlockingForAgent(
+        val res = inferenceEngine.generateSingleTurn(
             prompt = prompt,
             systemInstruction = systemInstruction,
             temperature = 0.7,

@@ -11,7 +11,6 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.BuildConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -34,10 +33,7 @@ data class WorkstationPreferences(
     val defaultTopP: Double = 0.95,
     val defaultTopK: Int = 40,
     val defaultContextLength: Int = 2048,
-    val maxAgentIterations: Int = 8,
-    val requireCodeRunConfirmation: Boolean = true,
     val requireFileDeleteConfirmation: Boolean = true,
-    val gmailOAuthClientId: String = "",
     val activeModelRepoId: String? = null
 )
 
@@ -48,11 +44,6 @@ class PreferencesRepository(private val context: Context) {
         .map { prefs ->
             val themeStr = prefs[KEY_THEME_MODE] ?: ThemeMode.DARK.name
             val theme = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.DARK)
-            val buildClientId = runCatching { BuildConfig.GMAIL_OAUTH_CLIENT_ID }
-                .getOrDefault("")
-                .takeUnless { it == "YOUR_GOOGLE_OAUTH_CLIENT_ID" }
-                .orEmpty()
-            val savedClientId = prefs[KEY_GMAIL_CLIENT_ID].orEmpty()
             WorkstationPreferences(
                 themeMode = theme,
                 offlineMode = prefs[KEY_OFFLINE_MODE] ?: false,
@@ -60,10 +51,7 @@ class PreferencesRepository(private val context: Context) {
                 defaultTopP = (prefs[KEY_TOP_P] ?: 0.95).coerceIn(0.05, 1.0),
                 defaultTopK = (prefs[KEY_TOP_K] ?: 40).coerceIn(1, 100),
                 defaultContextLength = (prefs[KEY_CONTEXT_LEN] ?: 2048).coerceIn(512, 8192),
-                maxAgentIterations = prefs[KEY_MAX_AGENT_ITERS] ?: 8,
-                requireCodeRunConfirmation = prefs[KEY_REQ_CODE_CONFIRM] ?: true,
                 requireFileDeleteConfirmation = prefs[KEY_REQ_DELETE_CONFIRM] ?: true,
-                gmailOAuthClientId = savedClientId.ifBlank { buildClientId },
                 activeModelRepoId = prefs[KEY_ACTIVE_MODEL_REPO]
             )
         }
@@ -85,19 +73,10 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun setMaxAgentIterations(iterations: Int) {
-        context.dataStore.edit { it[KEY_MAX_AGENT_ITERS] = iterations.coerceIn(1, 20) }
-    }
-
-    suspend fun setSecurityToggles(requireCodeConfirm: Boolean, requireDeleteConfirm: Boolean) {
+    suspend fun setRequireFileDeleteConfirmation(requireDeleteConfirm: Boolean) {
         context.dataStore.edit {
-            it[KEY_REQ_CODE_CONFIRM] = requireCodeConfirm
             it[KEY_REQ_DELETE_CONFIRM] = requireDeleteConfirm
         }
-    }
-
-    suspend fun setGmailOAuthClientId(clientId: String) {
-        context.dataStore.edit { it[KEY_GMAIL_CLIENT_ID] = clientId.trim() }
     }
 
     suspend fun setActiveModelRepoId(repoId: String?) {
@@ -113,10 +92,7 @@ class PreferencesRepository(private val context: Context) {
         private val KEY_TOP_P = doublePreferencesKey("default_top_p")
         private val KEY_TOP_K = intPreferencesKey("default_top_k")
         private val KEY_CONTEXT_LEN = intPreferencesKey("default_context_length")
-        private val KEY_MAX_AGENT_ITERS = intPreferencesKey("max_agent_iterations")
-        private val KEY_REQ_CODE_CONFIRM = booleanPreferencesKey("require_code_confirm")
         private val KEY_REQ_DELETE_CONFIRM = booleanPreferencesKey("require_delete_confirm")
-        private val KEY_GMAIL_CLIENT_ID = stringPreferencesKey("gmail_oauth_client_id")
         private val KEY_ACTIVE_MODEL_REPO = stringPreferencesKey("active_model_repo_id")
     }
 }

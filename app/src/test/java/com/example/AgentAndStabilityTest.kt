@@ -2,14 +2,14 @@ package com.example
 
 import android.content.Context
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
-import com.example.agent.AgentActionParser
-import com.example.agent.AgentDecision
 import com.example.data.local.LocalMindDatabase
 import com.example.hardware.DeviceHardwareDetector
 import com.example.hardware.DeviceHardwareSnapshot
@@ -42,9 +42,18 @@ class AgentAndStabilityTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun `main activity launches cleanly and displays home screen`() {
+    fun `main activity launches cleanly and exposes no Agent Mode or MCP UI`() {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("home_screen").assertExists()
+
+        // Neither Agent Mode nor MCP UI exists anywhere in top/bottom nav or HomeScreen
+        assertEquals(0, composeRule.onAllNodesWithTag("nav_agent").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("nav_mcp").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("drawer_nav_agent").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("drawer_nav_mcp").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("Agent Mode", substring = true, ignoreCase = true).fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("Recent Agent Tasks", substring = true, ignoreCase = true).fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("MCP", substring = false, ignoreCase = true).fetchSemanticsNodes().size)
 
         composeRule.onNodeWithTag("nav_models").performClick()
         composeRule.waitForIdle()
@@ -74,7 +83,7 @@ class AgentAndStabilityTest {
     }
 
     @Test
-    fun `room migrations 1 to 2 and 2 to 3 are idempotent when columns already exist`() {
+    fun `room migrations drop legacy mcp and agent tables idempotently`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val callback = object : SupportSQLiteOpenHelper.Callback(1) {
             override fun onCreate(db: SupportSQLiteDatabase) {
@@ -106,52 +115,20 @@ class AgentAndStabilityTest {
             LocalMindDatabase.MIGRATION_1_2.migrate(db)
             LocalMindDatabase.MIGRATION_2_3.migrate(db)
             LocalMindDatabase.MIGRATION_2_3.migrate(db)
+
+            db.execSQL("CREATE TABLE IF NOT EXISTS `mcp_server_configs` (`serverId` TEXT PRIMARY KEY NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS `mcp_server_logs` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL)")
+            LocalMindDatabase.MIGRATION_3_4.migrate(db)
+            LocalMindDatabase.MIGRATION_3_4.migrate(db)
+
+            db.execSQL("CREATE TABLE IF NOT EXISTS `agent_tasks` (`id` TEXT PRIMARY KEY NOT NULL)")
+            LocalMindDatabase.MIGRATION_4_5.migrate(db)
+            LocalMindDatabase.MIGRATION_4_5.migrate(db)
+
+            db.query("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'mcp_%' OR name = 'agent_tasks')").use { c ->
+                assertEquals(0, c.count)
+            }
         }
-    }
-
-    @Test
-    fun `agent parser handles markdown fences, aliases, final variants, and plain-text fallback`() {
-        val fencedTool = """
-            ```json
-            {"tool_name": "excel_create", "args": {"fileName": "budget.xlsx"}}
-            ```
-        """.trimIndent()
-        val d1 = AgentActionParser.parseAgentAction(fencedTool)
-        assertTrue(d1 is AgentDecision.ToolCall)
-        d1 as AgentDecision.ToolCall
-        assertEquals("excel_create", d1.tool)
-        assertEquals("budget.xlsx", d1.arguments["fileName"])
-
-        val multiJson = """Sure, running tool now: {"name": "device_memory", "parameters": {}} done."""
-        val d2 = AgentActionParser.parseAgentAction(multiJson)
-        assertTrue(d2 is AgentDecision.ToolCall)
-        assertEquals("device_memory", (d2 as AgentDecision.ToolCall).tool)
-
-        val toolAsFinal = """{"tool": "final", "summary": "Saved report.pdf"}"""
-        val d3 = AgentActionParser.parseAgentAction(toolAsFinal)
-        assertTrue(d3 is AgentDecision.FinalAnswer)
-        assertEquals("Saved report.pdf", (d3 as AgentDecision.FinalAnswer).text)
-
-        val proseFinal = "All requested calculations finished and saved to workspace/emi.xlsx."
-        assertTrue(AgentActionParser.parseAgentAction(proseFinal, allowPlainTextFinal = false) is AgentDecision.Malformed)
-        assertTrue(AgentActionParser.parseAgentAction(proseFinal, allowPlainTextFinal = true) is AgentDecision.FinalAnswer)
-    }
-
-    @Test
-    fun `agent server inference routes tools accurately and blocks gmail in offline mode`() {
-        val offlineServers = AgentActionParser.inferRequiredServers(
-            prompt = "Create an Excel EMI sheet, write a PDF summary, and send Gmail draft",
-            offlineMode = true
-        )
-        assertTrue("excel_mcp" in offlineServers)
-        assertTrue("pdf_mcp" in offlineServers)
-        assertFalse("gmail_mcp" in offlineServers)
-
-        val onlineServers = AgentActionParser.inferRequiredServers(
-            prompt = "Check my inbox and draft a reply",
-            offlineMode = false
-        )
-        assertTrue("gmail_mcp" in onlineServers)
     }
 
     @Test

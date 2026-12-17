@@ -78,6 +78,10 @@ class DocumentTemplateEngine(
     ): File {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val baseName = fileName?.takeIf { it.isNotBlank() }
+            ?.let { raw ->
+                WorkspaceDownloadHelper.ensureOutputExtension(raw, template.defaultExtension)
+                    .removePrefix("documents/")
+            }
             ?: "${template.name.lowercase()}_$ts.${template.defaultExtension}"
         val target = workspace.resolveSafe("documents/$baseName")
 
@@ -134,7 +138,7 @@ class DocumentTemplateEngine(
                 val items = listOf(
                     Triple("On-Device AI Workstation Setup", 1.0, 1200.0),
                     Triple("Document Automation Pipeline", 2.0, 450.0),
-                    Triple("Local MCP Integration Support", 5.0, 110.0)
+                    Triple("Local Tool Automation Support", 5.0, 110.0)
                 )
                 val subtotal = items.sumOf { it.second * it.third }
                 val tax = round2(subtotal * 0.18)
@@ -215,7 +219,7 @@ class DocumentTemplateEngine(
                             rows = listOf(
                                 listOf("Offline Inference Rollout", "AI Ops", "Active", "100% Local"),
                                 listOf("Document Automation", "Platform", "Verified", "XLSX/DOCX/PDF"),
-                                listOf("Security Compliance", "Security", "Enforced", "Localhost MCP")
+                                listOf("Security Compliance", "Security", "Enforced", "On-Device Sandbox")
                             )
                         )
                     )
@@ -318,7 +322,7 @@ class DocumentTemplateEngine(
                             bullets = listOf(
                                 "100% Offline LLM Inference via LiteRT-LM",
                                 "Hardware-Aware Memory Compatibility Guardrails",
-                                "Localhost-Only MCP Tool Servers & Agent Workflows"
+                                "On-Device Inference & Roleplay Studio"
                             )
                         ),
                         PresentationSlide(

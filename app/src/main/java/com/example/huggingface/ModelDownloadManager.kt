@@ -13,6 +13,8 @@ import com.example.data.local.LocalMindDatabase
 import com.example.hardware.DeviceHardwareDetector
 import com.example.hardware.DeviceHardwareSnapshot
 import com.example.hardware.ModelCompatibilityManager
+import com.example.inference.DetectedModelFormat
+import com.example.inference.ModelHeaderDetector
 import com.example.security.KeystoreCryptoManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -444,25 +446,31 @@ class ModelDownloadManager(
             val downloadId = "${resolvedModel.repoId}::$safeFileName"
 
             if (destFile.exists() && destFile.length() > 0L) {
-                database.downloadedModelDao().upsert(
-                    DownloadedModelEntity(
-                        repoId = resolvedModel.repoId,
-                        displayName = resolvedModel.displayName,
-                        architecture = resolvedModel.architecture,
-                        parameterBillions = resolvedModel.parameterBillions ?: 0.0,
-                        quantization = resolvedModel.quantization,
-                        fileName = safeFileName,
-                        localPath = destFile.absolutePath,
-                        fileSizeBytes = destFile.length(),
-                        sha256Expected = artifact.sha256,
-                        sha256Verified = false,
-                        license = resolvedModel.license,
-                        contextLength = resolvedModel.contextLength ?: 4096,
-                        supportsGpu = resolvedModel.spec.supportsGpuBackend,
-                        downloadedAtMs = System.currentTimeMillis()
+                val sizeMatches = artifact.sizeBytes <= 0L || destFile.length() == artifact.sizeBytes
+                val headerOk = ModelHeaderDetector.detect(destFile) !is DetectedModelFormat.Unsupported
+                if (sizeMatches && headerOk) {
+                    database.downloadedModelDao().upsert(
+                        DownloadedModelEntity(
+                            repoId = resolvedModel.repoId,
+                            displayName = resolvedModel.displayName,
+                            architecture = resolvedModel.architecture,
+                            parameterBillions = resolvedModel.parameterBillions ?: 0.0,
+                            quantization = resolvedModel.quantization,
+                            fileName = safeFileName,
+                            localPath = destFile.absolutePath,
+                            fileSizeBytes = destFile.length(),
+                            sha256Expected = artifact.sha256,
+                            sha256Verified = false,
+                            license = resolvedModel.license,
+                            contextLength = resolvedModel.contextLength ?: 4096,
+                            supportsGpu = resolvedModel.spec.supportsGpuBackend,
+                            downloadedAtMs = System.currentTimeMillis()
+                        )
                     )
-                )
-                return@withContext Result.success(downloadId)
+                    return@withContext Result.success(downloadId)
+                } else {
+                    destFile.delete()
+                }
             }
 
             enqueueWorkerDownload(

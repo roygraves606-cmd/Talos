@@ -87,8 +87,14 @@ open class DeviceHardwareDetector(private val context: Context) {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         runCatching { activityManager?.getMemoryInfo(memInfo) }
-        val totalRam = memInfo.totalMem.coerceAtLeast(0L)
-        val availRam = memInfo.availMem.coerceAtLeast(0L)
+        val procMem = if (!isRobolectricEnvironment()) readProcMemInfo() else null
+        val totalRam = maxOf(memInfo.totalMem.coerceAtLeast(0L), procMem?.memTotalBytes ?: 0L)
+        val rawAvail = if (!memInfo.lowMemory && procMem != null && procMem.memAvailableBytes > 0L) {
+            maxOf(memInfo.availMem.coerceAtLeast(0L), procMem.memAvailableBytes)
+        } else {
+            memInfo.availMem.coerceAtLeast(0L)
+        }
+        val availRam = if (totalRam > 0L) rawAvail.coerceIn(0L, totalRam) else rawAvail
         val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
         val primaryArch = abis.firstOrNull() ?: System.getProperty("os.arch").orEmpty()
         return DeviceHardwareSnapshot(
@@ -125,10 +131,16 @@ open class DeviceHardwareDetector(private val context: Context) {
         val memInfo = ActivityManager.MemoryInfo()
         runCatching { activityManager?.getMemoryInfo(memInfo) }
 
-        // Strictly use ActivityManager.MemoryInfo.totalMem (physical RAM reported by Linux kernel),
+        // Strictly use physical DRAM (ActivityManager.MemoryInfo + /proc/meminfo MemTotal/MemAvailable),
         // never OEM virtual/extended RAM or swap properties.
-        val totalRam = memInfo.totalMem.coerceAtLeast(0L)
-        val availRam = memInfo.availMem.coerceAtLeast(0L)
+        val procMem = if (!isRobolectricEnvironment()) readProcMemInfo() else null
+        val totalRam = maxOf(memInfo.totalMem.coerceAtLeast(0L), procMem?.memTotalBytes ?: 0L)
+        val rawAvail = if (!memInfo.lowMemory && procMem != null && procMem.memAvailableBytes > 0L) {
+            maxOf(memInfo.availMem.coerceAtLeast(0L), procMem.memAvailableBytes)
+        } else {
+            memInfo.availMem.coerceAtLeast(0L)
+        }
+        val availRam = if (totalRam > 0L) rawAvail.coerceIn(0L, totalRam) else rawAvail
 
         val appRamUsed = readAppMemoryUsageBytes(activityManager)
 
@@ -205,18 +217,26 @@ open class DeviceHardwareDetector(private val context: Context) {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         runCatching { activityManager?.getMemoryInfo(memInfo) }
-        return memInfo.availMem.coerceAtLeast(0L)
+        val procMem = if (!isRobolectricEnvironment()) readProcMemInfo() else null
+        val totalRam = maxOf(memInfo.totalMem.coerceAtLeast(0L), procMem?.memTotalBytes ?: 0L)
+        val rawAvail = if (!memInfo.lowMemory && procMem != null && procMem.memAvailableBytes > 0L) {
+            maxOf(memInfo.availMem.coerceAtLeast(0L), procMem.memAvailableBytes)
+        } else {
+            memInfo.availMem.coerceAtLeast(0L)
+        }
+        return if (totalRam > 0L) rawAvail.coerceIn(0L, totalRam) else rawAvail
     }
 
     fun isMemoryCritical(): Boolean {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         runCatching { activityManager?.getMemoryInfo(memInfo) }
-        return memInfo.lowMemory || memInfo.availMem < 128L * 1024L * 1024L
+        val avail = readAvailablePhysicalRamBytes()
+        return memInfo.lowMemory || avail < 128L * 1024L * 1024L
     }
 
     private fun readAppMemoryUsageBytes(activityManager: ActivityManager?): Long {
-        return try {
+        val pssOrHeap = try {
             val pids = intArrayOf(android.os.Process.myPid())
             val procMem = activityManager?.getProcessMemoryInfo(pids)
             val totalPssKb = procMem?.firstOrNull()?.totalPss ?: 0
@@ -230,6 +250,59 @@ open class DeviceHardwareDetector(private val context: Context) {
             val rt = Runtime.getRuntime()
             (rt.totalMemory() - rt.freeMemory()) + Debug.getNativeHeapAllocatedSize()
         }
+        val vmRss = if (!isRobolectricEnvironment()) readProcSelfVmRssBytes() else 0L
+        return maxOf(pssOrHeap, vmRss)
+    }
+
+    private fun isRobolectricEnvironment(): Boolean {
+        return Build.FINGERPRINT.equals("robolectric", ignoreCase = true) ||
+            Build.HARDWARE.equals("robolectric", ignoreCase = true)
+    }
+
+    private data class ProcMemInfoReading(
+        val memTotalBytes: Long,
+        val memAvailableBytes: Long
+    )
+
+    private fun readProcMemInfo(): ProcMemInfoReading? {
+        return runCatching {
+            val file = File("/proc/meminfo")
+            if (!file.exists() || !file.canRead()) return@runCatching null
+            var totalKb = 0L
+            var availKb = 0L
+            file.forEachLine { line ->
+                when {
+                    line.startsWith("MemTotal:") -> totalKb = parseProcMemKb(line)
+                    line.startsWith("MemAvailable:") -> availKb = parseProcMemKb(line)
+                }
+            }
+            if (totalKb > 0L || availKb > 0L) {
+                ProcMemInfoReading(
+                    memTotalBytes = totalKb * 1024L,
+                    memAvailableBytes = availKb * 1024L
+                )
+            } else null
+        }.getOrNull()
+    }
+
+    private fun readProcSelfVmRssBytes(): Long {
+        return runCatching {
+            val file = File("/proc/self/status")
+            if (!file.exists() || !file.canRead()) return@runCatching 0L
+            var rssKb = 0L
+            file.forEachLine { line ->
+                if (line.startsWith("VmRSS:")) {
+                    rssKb = parseProcMemKb(line)
+                    return@forEachLine
+                }
+            }
+            rssKb * 1024L
+        }.getOrDefault(0L)
+    }
+
+    private fun parseProcMemKb(line: String): Long {
+        val digits = line.substringAfter(':').trim().takeWhile { it.isDigit() }
+        return digits.toLongOrNull() ?: 0L
     }
 
     private fun readThermalStatus(): ThermalCondition {

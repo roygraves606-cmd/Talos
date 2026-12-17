@@ -55,13 +55,23 @@ data class CompatibilityReport(
     val recommendedBackend: InferenceBackendCapability,
     val reasons: List<String>,
     val warnings: List<String>,
-    val policyApplied: String
+    val policyApplied: String,
+    val effectiveRamBudgetBytes: Long = availablePhysicalRamBytes
 ) {
     val estimatedTotalRuntimeRamGb: Double
         get() = estimatedTotalRuntimeRamBytes / DeviceHardwareSnapshot.BYTES_PER_GB
     val requiredFreeStorageGb: Double
         get() = requiredFreeStorageBytes / DeviceHardwareSnapshot.BYTES_PER_GB
 }
+
+data class DeviceModelCapacity(
+    val nominalPhysicalRamGb: Int,
+    val safeModelRamBudgetBytes: Long,
+    val maxEstimatedWeightBytes: Long,
+    val maxParameterTierLabel: String,
+    val recommendedParameterRange: String,
+    val bottleneckNote: String? = null
+)
 
 /**
  * Evaluates whether a model can be safely downloaded and executed on this device.
@@ -137,6 +147,9 @@ class ModelCompatibilityManager {
             warnings += "Download size is unknown; open Model Card to fetch file sizes."
         }
 
+        val effectiveBudgetBytes = computeEffectiveRamBudgetBytes(hardware, model.runtimeFormat)
+        val nominalRamGb = estimateNominalPhysicalRamGb(hardware.totalPhysicalRamBytes)
+
         // 4. Parameter tier policy enforcement
         val policyLabel = when {
             knownParams == null -> {
@@ -149,6 +162,12 @@ class ModelCompatibilityManager {
                 "Policy 1B–5B: Recommended mobile range when runtime footprint fits physical RAM."
             }
             knownParams <= 8.5 -> {
+                if (hardware.totalPhysicalRamBytes > 0L && hardware.totalPhysicalRamBytes < 5_200_000_000L) {
+                    reasons += "5B–8B policy blocked: requires at least 6 GB physical RAM (device has ${formatBytes(hardware.totalPhysicalRamBytes)})."
+                } else if (hardware.totalPhysicalRamBytes in 1L until 7_200_000_000L) {
+                    warnings += "5B–8B inference on ~6 GB physical RAM has tight OS headroom; use Q3/Q4 quantization."
+                    hasRealCaution = true
+                }
                 if (hardware.cpuCores < 6 && bestBackend != InferenceBackendCapability.GPU) {
                     warnings += "CPU execution on ${hardware.cpuCores} cores may run slowly for 5B–8B models."
                     hasRealCaution = true
@@ -157,10 +176,10 @@ class ModelCompatibilityManager {
                     warnings += "Device thermal state is ${hardware.thermalStatus.label}; sustained 5B–8B inference may throttle."
                     hasRealCaution = true
                 }
-                "Policy 5B–8B: Evaluated by physical RAM, storage, and thermal headroom."
+                "Policy 5B–8B: Evaluated by physical RAM (>=6 GB), storage, and thermal headroom."
             }
             knownParams <= 14.5 -> {
-                if (hardware.totalPhysicalRamBytes < 10L * GB) {
+                if (nominalRamGb < 10 && hardware.totalPhysicalRamBytes < 9_600_000_000L) {
                     reasons += "8B–14B models typically require >=10 GB physical RAM; device has ${formatBytes(hardware.totalPhysicalRamBytes)}."
                 }
                 "Policy 8B–14B: Requires >=10 GB physical RAM and storage headroom."
@@ -189,23 +208,20 @@ class ModelCompatibilityManager {
             }
         }
 
-        // 5. Physical RAM checks accounting for Android reclaimable page cache + mmap
+        // 5. Physical RAM checks accounting for bounded reclaimable Android page cache + mmap
         if (knownWeightBytes > 0L) {
-            val reclaimableBudget = if (!hardware.isLowMemorySystemFlag && hardware.totalPhysicalRamBytes > 0L) {
-                val ratio = if (model.runtimeFormat == RuntimeFormatSupport.GGUF) 0.58 else 0.52
-                maxOf(hardware.availablePhysicalRamBytes, (hardware.totalPhysicalRamBytes * ratio).roundToLong())
-            } else {
-                hardware.availablePhysicalRamBytes
-            }
-
             val tightRamThreshold = (hardware.totalPhysicalRamBytes * 0.72).roundToLong()
 
             if (hardware.totalPhysicalRamBytes < totalRuntimeRamBytes) {
                 reasons += "Physical RAM (${formatBytes(hardware.totalPhysicalRamBytes)}) is below estimated runtime footprint (${formatBytes(totalRuntimeRamBytes)})."
-            } else if (reclaimableBudget < knownWeightBytes + 128L * MB) {
-                reasons += "Available physical RAM (${formatBytes(hardware.availablePhysicalRamBytes)} free / ${formatBytes(hardware.totalPhysicalRamBytes)} total) is too low for ${formatBytes(knownWeightBytes)} weights."
-            } else if (hardware.totalPhysicalRamBytes < requiredTotalPhysicalRam || totalRuntimeRamBytes > tightRamThreshold) {
-                warnings += "RAM headroom is tight (${formatBytes(totalRuntimeRamBytes)} est. runtime on ${formatBytes(hardware.totalPhysicalRamBytes)} total RAM); close background apps if needed."
+            } else if (effectiveBudgetBytes < totalRuntimeRamBytes) {
+                reasons += "Available physical RAM (${formatBytes(hardware.availablePhysicalRamBytes)} free, ${formatBytes(effectiveBudgetBytes)} safe budget) is below ${formatBytes(totalRuntimeRamBytes)} runtime footprint."
+            } else if (
+                hardware.totalPhysicalRamBytes < requiredTotalPhysicalRam ||
+                totalRuntimeRamBytes + safetyMarginBytes > effectiveBudgetBytes ||
+                totalRuntimeRamBytes > tightRamThreshold
+            ) {
+                warnings += "RAM headroom is tight (${formatBytes(totalRuntimeRamBytes)} est. runtime vs ${formatBytes(effectiveBudgetBytes)} safe budget); close background apps if needed."
                 hasRealCaution = true
             }
         }
@@ -246,8 +262,101 @@ class ModelCompatibilityManager {
             recommendedBackend = bestBackend,
             reasons = reasons,
             warnings = warnings,
-            policyApplied = policyLabel
+            policyApplied = policyLabel,
+            effectiveRamBudgetBytes = effectiveBudgetBytes
         )
+    }
+
+    fun calculateDeviceCapacity(hardware: DeviceHardwareSnapshot): DeviceModelCapacity {
+        val nominalGb = estimateNominalPhysicalRamGb(hardware.totalPhysicalRamBytes)
+        val safeBudget = computeEffectiveRamBudgetBytes(hardware, RuntimeFormatSupport.GGUF)
+        val ramMaxWeight = when {
+            safeBudget <= 0L -> 0L
+            safeBudget < 1_024L * MB -> (safeBudget * 0.70).roundToLong()
+            else -> (safeBudget * 0.80).roundToLong()
+        }
+
+        val storageMaxWeight = if (hardware.freeStorageBytes > 0L) {
+            ((hardware.freeStorageBytes - 96L * MB).coerceAtLeast(0L) / 1.10).roundToLong()
+        } else {
+            Long.MAX_VALUE
+        }
+        val effectiveMaxWeight = minOf(ramMaxWeight, storageMaxWeight).coerceAtLeast(0L)
+
+        val tierLabel = when {
+            nominalGb >= 40 -> "32B+ Eligible"
+            nominalGb >= 24 -> "14B–27B Eligible"
+            nominalGb >= 12 -> "8B–14B Eligible"
+            nominalGb >= 8 -> "Up to 7B–8B"
+            nominalGb >= 6 -> "Up to 4B–5B"
+            nominalGb >= 4 -> "Up to 1B–3B"
+            else -> "<= 1B Only"
+        }
+
+        val paramRange = when {
+            nominalGb >= 40 -> "Up to 32B+"
+            nominalGb >= 24 -> "8B – 27B (Q4_K_M / LiteRT)"
+            nominalGb >= 12 -> "4B – 12B (Q4_K_M / LiteRT)"
+            nominalGb >= 8 -> "1B – 7B (Q4_K_M / LiteRT)"
+            nominalGb >= 6 -> "1B – 4B (Q4_K_M / LiteRT)"
+            nominalGb >= 4 -> "0.5B – 2B (Q4_K_M / LiteRT)"
+            else -> "<= 1B (Q4 / LiteRT)"
+        }
+
+        val bottleneck = when {
+            hardware.isLowMemorySystemFlag ->
+                "System low-memory flag is active; close background apps before loading large weights."
+            !hardware.cpuArchitecture.contains("64") && hardware.cpuArchitecture.isNotBlank() ->
+                "32-bit ABI (${hardware.cpuArchitecture}) caps usable weights to ~1.2 GB."
+            hardware.freeStorageBytes > 0L && storageMaxWeight < ramMaxWeight ->
+                "Free storage (${formatBytes(hardware.freeStorageBytes)}) caps largest downloadable weight to ${formatBytes(storageMaxWeight)}."
+            hardware.thermalStatus.isThrottlingRisk ->
+                "Thermal state (${hardware.thermalStatus.label}) may reduce sustained tok/s."
+            else -> null
+        }
+
+        return DeviceModelCapacity(
+            nominalPhysicalRamGb = nominalGb,
+            safeModelRamBudgetBytes = safeBudget,
+            maxEstimatedWeightBytes = effectiveMaxWeight,
+            maxParameterTierLabel = tierLabel,
+            recommendedParameterRange = paramRange,
+            bottleneckNote = bottleneck
+        )
+    }
+
+    fun computeEffectiveRamBudgetBytes(
+        hardware: DeviceHardwareSnapshot,
+        runtimeFormat: RuntimeFormatSupport
+    ): Long {
+        val total = hardware.totalPhysicalRamBytes.coerceAtLeast(0L)
+        if (total <= 0L) return 0L
+        val avail = hardware.availablePhysicalRamBytes.coerceIn(0L, total)
+        if (hardware.isLowMemorySystemFlag) return avail
+        val reclaimableShare = if (runtimeFormat == RuntimeFormatSupport.GGUF) 0.24 else 0.18
+        val maxShareCeiling = if (runtimeFormat == RuntimeFormatSupport.GGUF) 0.62 else 0.56
+        val reclaimableCache = (total * reclaimableShare).roundToLong()
+        val ceiling = (total * maxShareCeiling).roundToLong()
+        return minOf(ceiling, avail + reclaimableCache).coerceAtLeast(avail)
+    }
+
+    fun estimateNominalPhysicalRamGb(totalPhysicalRamBytes: Long): Int {
+        if (totalPhysicalRamBytes <= 0L) return 0
+        val gb = totalPhysicalRamBytes / DeviceHardwareSnapshot.BYTES_PER_GB
+        return when {
+            gb >= 36.0 -> maxOf(40, kotlin.math.ceil(gb).toInt())
+            gb >= 28.0 -> 32
+            gb >= 21.0 -> 24
+            gb >= 14.0 -> 16
+            gb >= 10.3 -> 12
+            gb >= 8.8 -> 10
+            gb >= 6.8 -> 8
+            gb >= 5.0 -> 6
+            gb >= 3.3 -> 4
+            gb >= 2.4 -> 3
+            gb >= 1.6 -> 2
+            else -> 1
+        }
     }
 
     private fun estimateKvCacheBytes(

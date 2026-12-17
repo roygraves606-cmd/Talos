@@ -20,7 +20,7 @@ import kotlin.random.Random
  * On-device GGUF inference engine backed by llama.cpp (via org.nehuatl.llamacpp.LlamaContext).
  * Implements [LocalLlmEngine] with:
  * - Binary GGUF header verification via [ModelHeaderDetector]
- * - Safe ParcelFileDescriptor lifecycle (native initContextWithFd dups the fd, so Java pfd is closed cleanly)
+ * - Safe ParcelFileDescriptor lifecycle via detachFd() (transfers fd ownership cleanly to native initContextWithFd without triggering fdsan)
  * - Context starting at 2048 with tuned mobile batch size (256), mmap, and thermal-aware thread count
  * - Native chat template with tested fallback ([ChatPromptFormatter]) and context-budget trimming
  * - Atomic non-blocking cancellation so stop/switch never deadlocks
@@ -31,11 +31,17 @@ class LlamaCppRunner internal constructor(
     private val nativeLogCapture: () -> List<String>
 ) : LocalLlmEngine {
 
+    private var factoryWithDiag: LlamaSessionFactory? = null
+
     constructor(context: Context) : this(
         context = context,
-        sessionFactory = DefaultLlamaSessionFactory(context),
+        sessionFactory = DefaultLlamaSessionFactory(context) { _, _ -> },
         nativeLogCapture = { captureOwnProcessNativeLogs() }
-    )
+    ) {
+        factoryWithDiag = DefaultLlamaSessionFactory(context) { line, isErr ->
+            recordDiagnostic(line, isErr)
+        }
+    }
 
     override val backendCapability: InferenceBackendCapability = InferenceBackendCapability.LLAMA_CPP
     override val supportedFormat: DetectedModelFormat = DetectedModelFormat.Gguf
@@ -44,7 +50,17 @@ class LlamaCppRunner internal constructor(
         val nCtx: Int,
         val useMmap: Boolean,
         val nBatch: Int,
-        val nThreads: Int
+        val nThreads: Int,
+        val nGpuLayers: Int = 0
+    )
+
+    data class NativeLibCheckResult(
+        val loaded: Boolean,
+        val supportedAbis: List<String>,
+        val nativeLibDir: String,
+        val packagedLibraries: List<String>,
+        val detail: String,
+        val errorTrace: String? = null
     )
 
     internal interface LlamaSession {
@@ -67,7 +83,8 @@ class LlamaCppRunner internal constructor(
     }
 
     private class DefaultLlamaSessionFactory(
-        private val context: Context
+        private val context: Context,
+        private val diagLogger: (String, Boolean) -> Unit
     ) : LlamaSessionFactory {
         override fun openSession(
             file: File,
@@ -75,10 +92,15 @@ class LlamaCppRunner internal constructor(
             attempt: GgufLoadAttempt,
             tokenCallback: (String) -> Unit
         ): LlamaSession {
-            val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
-            if (primaryAbi.isNotEmpty() && primaryAbi != "arm64-v8a" && primaryAbi != "x86_64") {
-                throw IllegalStateException(
-                    "Unsupported primary ABI '$primaryAbi' for llama.cpp (requires arm64-v8a or x86_64)."
+            val libCheck = verifyNativeLibraryLoaded(context)
+            diagLogger(
+                "NativeLibCheck | loaded=${libCheck.loaded} | abis=${libCheck.supportedAbis} | dir=${libCheck.nativeLibDir} | libs=${libCheck.packagedLibraries} | ${libCheck.detail}",
+                !libCheck.loaded
+            )
+            if (!libCheck.loaded) {
+                throw UnsatisfiedLinkError(
+                    "llama.cpp native library failed to load (${libCheck.detail}). " +
+                        "ABIs=${libCheck.supportedAbis}, dir=${libCheck.nativeLibDir}, packaged=${libCheck.packagedLibraries}"
                 )
             }
 
@@ -91,40 +113,53 @@ class LlamaCppRunner internal constructor(
                 )
             }
 
-            // Open read-only FD and close it right after LlamaContext constructor returns
-            // because native initContextWithFd calls dup(model_fd) and owns its duplicate.
-            val nativeCtx = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                val statSize = runCatching { pfd.statSize }.getOrDefault(-1L)
-                if (pfd.fd < 0 || statSize == 0L) {
-                    throw IllegalStateException(
-                        "Invalid file descriptor for ${file.name} (fd=${pfd.fd}, size=$statSize)."
-                    )
-                }
-                val ctxId = abs(Random.nextInt()).coerceAtLeast(1)
-                val params: Map<String, Any> = mapOf(
-                    "model" to fileUri,
-                    "model_fd" to pfd.fd,
-                    "use_mmap" to attempt.useMmap,
-                    "use_mlock" to false,
-                    "n_ctx" to attempt.nCtx,
-                    "embedding" to false,
-                    "n_batch" to attempt.nBatch,
-                    "n_threads" to attempt.nThreads,
-                    "n_gpu_layers" to 0,
-                    "vocab_only" to false,
-                    "lora" to "",
-                    "lora_scaled" to 1.0,
-                    "rope_freq_base" to 0.0,
-                    "rope_freq_scale" to 0.0,
-                    "mmproj_fd" to -1,
-                    "image_fds" to emptyList<Int>()
-                )
+            val ctxId = abs(Random.nextInt()).coerceAtLeast(1)
+            val (detachedFd, statSize) = openDetachedReadOnlyFd(file)
+            val params: Map<String, Any> = mapOf(
+                "model" to fileUri,
+                "model_fd" to detachedFd,
+                "use_mmap" to attempt.useMmap,
+                "use_mlock" to false,
+                "n_ctx" to attempt.nCtx,
+                "embedding" to false,
+                "n_batch" to attempt.nBatch,
+                "n_threads" to attempt.nThreads,
+                "n_gpu_layers" to attempt.nGpuLayers,
+                "vocab_only" to false,
+                "lora" to "",
+                "lora_scaled" to 1.0,
+                "rope_freq_base" to 0.0,
+                "rope_freq_scale" to 0.0,
+                "mmproj_fd" to -1,
+                "image_fds" to emptyList<Int>()
+            )
+            diagLogger(
+                "LlamaContext init call | ctxId=$ctxId | path=${file.absolutePath} | size=${file.length()} | statSize=$statSize | detachedFd=$detachedFd | n_ctx=${attempt.nCtx} | n_gpu_layers=${attempt.nGpuLayers} | use_mmap=${attempt.useMmap} | n_batch=${attempt.nBatch} | n_threads=${attempt.nThreads}",
+                false
+            )
+            val preNativeLogs = captureOwnProcessNativeLogs()
+            val nativeCtx = try {
                 LlamaContext(ctxId, params)
+            } catch (t: Throwable) {
+                val postNativeLogs = captureOwnProcessNativeLogs()
+                val nativeErr = extractNativeErrorSummary(preNativeLogs, postNativeLogs)
+                diagLogger(
+                    "LlamaContext init threw | ctxId=$ctxId | error=${t::class.java.name}: ${t.message} | nativeError=${nativeErr ?: "none captured"}",
+                    true
+                )
+                if (!nativeErr.isNullOrBlank()) {
+                    throw IllegalStateException("${t.message ?: "LlamaContext failed"} | native: $nativeErr", t)
+                }
+                throw t
             }
+            diagLogger(
+                "LlamaContext raw result | ctxId=$ctxId | contextPtr=0x${java.lang.Long.toHexString(nativeCtx.context)} (${nativeCtx.context}) | modelDetails=${nativeCtx.modelDetails}",
+                nativeCtx.context == 0L
+            )
 
             if (nativeCtx.context == 0L) {
                 runCatching { nativeCtx.release() }
-                throw IllegalStateException("llama.cpp initContextWithFd returned null context pointer (0L).")
+                throw IllegalStateException("llama.cpp initContextWithFd returned raw contextPtr=0L.")
             }
             nativeCtx.setTokenCallback(tokenCallback)
 
@@ -156,24 +191,66 @@ class LlamaCppRunner internal constructor(
     private val cancelRequested = AtomicBoolean(false)
     private val tokenSink = AtomicReference<((String) -> Unit)?>(null)
     private var lastThreads: Int = 4
+    private val diagnosticLogs = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+    private fun recordDiagnostic(message: String, isError: Boolean = false) {
+        if (isError) {
+            runCatching { android.util.Log.e(LOG_TAG, message) }
+        } else {
+            runCatching { android.util.Log.i(LOG_TAG, message) }
+        }
+        synchronized(diagnosticLogs) {
+            diagnosticLogs.add(message)
+            while (diagnosticLogs.size > 120) {
+                diagnosticLogs.removeAt(0)
+            }
+        }
+    }
+
+    fun getDiagnosticLogs(): List<String> = synchronized(diagnosticLogs) { diagnosticLogs.toList() }
 
     override fun loadModel(
         file: File,
         settings: InferenceSamplerSettings,
         hardware: DeviceHardwareSnapshot,
-        architectureHint: String
+        architectureHint: String,
+        expectedFileSizeBytes: Long
     ): Result<Unit> {
         return try {
+            val rawPath = file.path
+            val absPath = file.absolutePath
+            val isUriScheme = rawPath.startsWith("content:", ignoreCase = true) ||
+                rawPath.contains("content://", ignoreCase = true) ||
+                rawPath.startsWith("http://", ignoreCase = true) ||
+                rawPath.startsWith("https://", ignoreCase = true) ||
+                rawPath.startsWith("file://", ignoreCase = true) ||
+                absPath.contains("content:/", ignoreCase = true)
+            if (isUriScheme || !file.isAbsolute) {
+                val msg = "GGUF path must be a real filesystem path, not a URI: '$rawPath'."
+                recordDiagnostic(msg, true)
+                return Result.failure(IllegalArgumentException(msg))
+            }
             if (!file.exists() || !file.isFile) {
-                return Result.failure(
-                    IllegalStateException("GGUF file does not exist at ${file.absolutePath}.")
-                )
+                val msg = "GGUF file does not exist at $absPath."
+                recordDiagnostic(msg, true)
+                return Result.failure(IllegalStateException(msg))
             }
             if (!file.canRead()) {
-                return Result.failure(
-                    IllegalStateException("GGUF file is not readable at ${file.absolutePath}.")
-                )
+                val msg = "GGUF file is not readable at $absPath."
+                recordDiagnostic(msg, true)
+                return Result.failure(IllegalStateException(msg))
             }
+            if (file.length() <= 0L) {
+                val msg = "GGUF file is empty (0 bytes) at $absPath."
+                recordDiagnostic(msg, true)
+                return Result.failure(IllegalStateException(msg))
+            }
+            if (expectedFileSizeBytes > 0L && file.length() != expectedFileSizeBytes) {
+                val msg = "GGUF file size mismatch for ${file.name}: on-disk=${file.length()} bytes, expected Hugging Face size=$expectedFileSizeBytes bytes. Delete and re-download."
+                recordDiagnostic(msg, true)
+                return Result.failure(IllegalStateException(msg))
+            }
+
             when (val detected = ModelHeaderDetector.detect(file)) {
                 DetectedModelFormat.Gguf -> Unit
                 DetectedModelFormat.LiteRtLm -> return Result.failure(
@@ -204,30 +281,41 @@ class LlamaCppRunner internal constructor(
                 hardware = hardware
             )
 
+            val activeFactory = factoryWithDiag ?: sessionFactory
             val preLoadLogs = runCatching { nativeLogCapture() }.getOrDefault(emptyList())
             val attemptErrors = mutableListOf<String>()
             var loadedSession: LlamaSession? = null
             var succeededAttempt: GgufLoadAttempt? = null
 
             for (attempt in attempts) {
+                recordDiagnostic(
+                    "Attempting GGUF load | file=${file.name} | size=${file.length()} bytes | expected=$expectedFileSizeBytes | n_ctx=${attempt.nCtx} | n_gpu_layers=${attempt.nGpuLayers} | mmap=${attempt.useMmap} | batch=${attempt.nBatch} | threads=${attempt.nThreads}"
+                )
                 try {
-                    val session = sessionFactory.openSession(
+                    val session = activeFactory.openSession(
                         file = file,
                         fileUri = fileUri,
                         attempt = attempt
                     ) { token ->
                         tokenSink.get()?.invoke(token)
                     }
+                    recordDiagnostic(
+                        "Session opened | contextPtr=0x${java.lang.Long.toHexString(session.contextPtr)} | modelDetails=${session.modelDetails}"
+                    )
                     if (session.contextPtr == 0L) {
                         runCatching { session.release() }
-                        throw IllegalStateException("llama.cpp returned null native context pointer.")
+                        throw IllegalStateException("llama.cpp returned null native context pointer (0L).")
                     }
                     loadedSession = session
                     succeededAttempt = attempt
                     break
                 } catch (t: Throwable) {
                     val reason = formatAttemptError(t)
-                    attemptErrors += "n_ctx=${attempt.nCtx}, mmap=${attempt.useMmap}: $reason"
+                    recordDiagnostic(
+                        "Attempt failed | n_ctx=${attempt.nCtx} | n_gpu_layers=${attempt.nGpuLayers} | mmap=${attempt.useMmap} | error=$reason",
+                        true
+                    )
+                    attemptErrors += "n_ctx=${attempt.nCtx}, gpu=${attempt.nGpuLayers}, mmap=${attempt.useMmap}: $reason"
                     if (isNonRetryableError(t)) {
                         break
                     }
@@ -252,12 +340,13 @@ class LlamaCppRunner internal constructor(
                         append(" [").append(lastAttemptMsg).append("]")
                     }
                 }
+                recordDiagnostic(fullMessage, true)
                 return Result.failure(IllegalStateException(fullMessage))
             }
 
             activeSession = loadedSession
             activeContextId = loadedSession.contextPtr.hashCode()
-            loadedFilePath = file.absolutePath
+            loadedFilePath = absPath
             loadedArchitectureHint = buildString {
                 append(architectureHint).append(' ')
                 append(file.name).append(' ')
@@ -269,9 +358,9 @@ class LlamaCppRunner internal constructor(
             Result.success(Unit)
         } catch (t: Throwable) {
             unload()
-            Result.failure(
-                IllegalStateException("llama.cpp load failed: ${t.message ?: t::class.java.simpleName}", t)
-            )
+            val msg = "llama.cpp load failed: ${t.message ?: t::class.java.simpleName}"
+            recordDiagnostic(msg, true)
+            Result.failure(IllegalStateException(msg, t))
         }
     }
 
@@ -437,7 +526,7 @@ class LlamaCppRunner internal constructor(
                 )
             )
             if (memoryAborted.get()) {
-                return Result.failure(IllegalStateException("Memory pressure critical during agent step."))
+                return Result.failure(IllegalStateException("Memory pressure critical during generation."))
             }
             val resultErr = result["error"] as? String
             if (!resultErr.isNullOrBlank()) {
@@ -531,8 +620,77 @@ class LlamaCppRunner internal constructor(
     }
 
     companion object {
+        const val LOG_TAG = "LocalMindGGUF"
         const val DEFAULT_MOBILE_CTX = 2048
         const val DEFAULT_MOBILE_BATCH = 256
+        private const val LARGE_GGUF_SAFE_CTX_THRESHOLD_BYTES = 1_800_000_000L
+
+        internal fun openDetachedReadOnlyFd(file: File): Pair<Int, Long> {
+            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val statSize = runCatching { pfd.statSize }.getOrDefault(-1L)
+            if (pfd.fd < 0 || statSize == 0L) {
+                val badFd = pfd.fd
+                runCatching { pfd.close() }
+                throw IllegalStateException(
+                    "Invalid file descriptor for ${file.name} (fd=$badFd, size=$statSize)."
+                )
+            }
+            // Transfer FD ownership to native llama.cpp via detachFd() BEFORE initContextWithFd runs.
+            // Native initContextWithFd closes/fdopens model_fd directly; keeping ParcelFileDescriptor ownership
+            // causes Android fdsan SIGABRT ("attempted to close file descriptor ..., actually owned by ParcelFileDescriptor").
+            val detachedFd = try {
+                pfd.detachFd()
+            } catch (t: Throwable) {
+                runCatching { pfd.close() }
+                throw t
+            }
+            return detachedFd to statSize
+        }
+
+        fun verifyNativeLibraryLoaded(context: Context): NativeLibCheckResult {
+            val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+            val primaryAbi = abis.firstOrNull().orEmpty()
+            val nativeLibDir = context.applicationInfo?.nativeLibraryDir.orEmpty()
+            val packagedLibs = runCatching {
+                val dir = File(nativeLibDir)
+                if (dir.exists() && dir.isDirectory) {
+                    dir.listFiles()?.map { it.name }?.filter { it.contains("rnllama") }?.sorted().orEmpty()
+                } else {
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
+
+            if (primaryAbi.isNotEmpty() && primaryAbi != "arm64-v8a" && primaryAbi != "x86_64") {
+                return NativeLibCheckResult(
+                    loaded = false,
+                    supportedAbis = abis,
+                    nativeLibDir = nativeLibDir,
+                    packagedLibraries = packagedLibs,
+                    detail = "Unsupported primary ABI '$primaryAbi' (requires arm64-v8a or x86_64)."
+                )
+            }
+
+            return try {
+                Class.forName("org.nehuatl.llamacpp.LlamaContext")
+                NativeLibCheckResult(
+                    loaded = true,
+                    supportedAbis = abis,
+                    nativeLibDir = nativeLibDir,
+                    packagedLibraries = packagedLibs,
+                    detail = "LlamaContext static initializer & librnllama load succeeded"
+                )
+            } catch (t: Throwable) {
+                val cause = (t as? ExceptionInInitializerError)?.exception ?: t
+                NativeLibCheckResult(
+                    loaded = false,
+                    supportedAbis = abis,
+                    nativeLibDir = nativeLibDir,
+                    packagedLibraries = packagedLibs,
+                    detail = "${cause::class.java.simpleName}: ${cause.message ?: "Failed to load librnllama"}",
+                    errorTrace = cause.stackTraceToString()
+                )
+            }
+        }
 
         internal fun buildLoadAttempts(
             requestedCtx: Int,
@@ -552,21 +710,29 @@ class LlamaCppRunner internal constructor(
                     nCtx = targetCtx,
                     useMmap = true,
                     nBatch = batch,
-                    nThreads = requestedThreads
+                    nThreads = requestedThreads,
+                    nGpuLayers = 0
                 )
                 if (allowNoMmap) {
                     candidates += GgufLoadAttempt(
                         nCtx = targetCtx,
                         useMmap = false,
                         nBatch = batch,
-                        nThreads = requestedThreads
+                        nThreads = requestedThreads,
+                        nGpuLayers = 0
                     )
                 }
             }
 
-            addCtxPair(ctx)
-            if (ctx > 2048) addCtxPair(2048)
-            if (ctx > 1024) addCtxPair(1024)
+            if (fileSizeBytes >= LARGE_GGUF_SAFE_CTX_THRESHOLD_BYTES || ctx <= 1024) {
+                // Large GGUFs (e.g. 2.6 GB wilfred-4b-Q4_K_M) start strictly with n_ctx=1024, n_gpu_layers=0
+                addCtxPair(minOf(ctx, 1024))
+                if (ctx > 512) addCtxPair(512)
+            } else {
+                addCtxPair(ctx)
+                if (ctx > 2048) addCtxPair(2048)
+                if (ctx > 1024) addCtxPair(1024)
+            }
             return candidates.distinct()
         }
 
@@ -577,16 +743,21 @@ class LlamaCppRunner internal constructor(
         }
 
         internal fun isNonRetryableError(t: Throwable): Boolean {
+            if (t is UnsatisfiedLinkError) return true
             val msg = t.message.orEmpty().lowercase()
             return msg.contains("unsupported primary abi") ||
+                msg.contains("native library failed to load") ||
                 msg.contains("only 64-bit architectures") ||
                 msg.contains("not in gguf format") ||
                 msg.contains("not a valid gguf") ||
                 msg.contains("unsupported model header") ||
                 msg.contains("litertlm header") ||
                 msg.contains("unknown model architecture") ||
+                msg.contains("error loading model architecture") ||
                 msg.contains("invalid model_fd") ||
-                msg.contains("missing required parameter")
+                msg.contains("missing required parameter") ||
+                msg.contains("file size mismatch") ||
+                msg.contains("not a uri")
         }
 
         internal fun extractNativeErrorSummary(
@@ -617,8 +788,8 @@ class LlamaCppRunner internal constructor(
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
                 .distinct()
-                .takeLast(2)
-            return if (chosen.isEmpty()) null else chosen.joinToString(" | ").take(260)
+                .takeLast(3)
+            return if (chosen.isEmpty()) null else chosen.joinToString(" | ").take(320)
         }
 
         private fun captureOwnProcessNativeLogs(): List<String> {
@@ -630,10 +801,13 @@ class LlamaCppRunner internal constructor(
                     "-v",
                     "tag",
                     "-t",
-                    "80",
+                    "100",
                     "--pid=$pid",
                     "RNLlama:V",
+                    "RNLlamaContext:V",
                     "RNLLAMA_ANDROID_JNI:V",
+                    "llama:V",
+                    "ggml:V",
                     "*:S"
                 ).redirectErrorStream(true).start()
                 val lines = process.inputStream.bufferedReader().use { it.readLines() }

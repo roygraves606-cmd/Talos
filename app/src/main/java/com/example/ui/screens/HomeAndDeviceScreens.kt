@@ -24,8 +24,8 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DeveloperBoard
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Thermostat
@@ -38,18 +38,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.data.local.AgentTaskEntity
 import com.example.documents.DocumentTemplateType
 import com.example.hardware.DeviceHardwareSnapshot
 import com.example.hardware.ModelCompatibilityManager
 import com.example.inference.InferenceRuntimeState
-import com.example.mcp.McpServerRuntimeStatus
 import com.example.ui.components.HeroWorkstationBanner
 import com.example.ui.components.MetricGaugeCard
 import com.example.ui.components.SectionHeader
@@ -60,29 +59,29 @@ import com.example.ui.components.StatusDotPill
 fun HomeScreen(
     hardware: DeviceHardwareSnapshot,
     inferenceState: InferenceRuntimeState,
-    mcpStatuses: List<McpServerRuntimeStatus>,
-    recentTasks: List<AgentTaskEntity>,
     offlineMode: Boolean,
     onNavigateToModels: () -> Unit,
     onNavigateToChat: () -> Unit,
-    onNavigateToAgent: () -> Unit,
-    onNavigateToMcp: () -> Unit,
+    onNavigateToCharacters: () -> Unit,
     onNavigateToDevice: () -> Unit,
     onQuickCreateTemplate: (DocumentTemplateType) -> Unit
 ) {
     val usedRamRatio = if (hardware.totalPhysicalRamBytes > 0L) {
-        1f - (hardware.availablePhysicalRamBytes.toFloat() / hardware.totalPhysicalRamBytes.toFloat())
+        (1f - (hardware.availablePhysicalRamBytes.toFloat() / hardware.totalPhysicalRamBytes.toFloat())).coerceIn(0f, 1f)
     } else 0f
     val usedStorageRatio = if (hardware.totalStorageBytes > 0L) {
-        1f - (hardware.freeStorageBytes.toFloat() / hardware.totalStorageBytes.toFloat())
+        (1f - (hardware.freeStorageBytes.toFloat() / hardware.totalStorageBytes.toFloat())).coerceIn(0f, 1f)
     } else 0f
-    val runningMcp = mcpStatuses.count { it.isRunning }
 
-    val deviceMaxModelTier = when {
-        hardware.totalPhysicalRamBytes >= 40L * 1024 * 1024 * 1024 -> "32B+ Eligible"
-        hardware.totalPhysicalRamBytes >= 12L * 1024 * 1024 * 1024 -> "8B–14B Eligible"
-        hardware.totalPhysicalRamBytes >= 6L * 1024 * 1024 * 1024 -> "Up to 4B"
-        else -> "Up to 1B–2B"
+    val capacity = remember(
+        hardware.totalPhysicalRamBytes,
+        hardware.availablePhysicalRamBytes,
+        hardware.freeStorageBytes,
+        hardware.isLowMemorySystemFlag,
+        hardware.cpuArchitecture,
+        hardware.thermalStatus
+    ) {
+        ModelCompatibilityManager().calculateDeviceCapacity(hardware)
     }
 
     LazyColumn(
@@ -149,7 +148,7 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        StatusDotPill(label = deviceMaxModelTier, active = true)
+                        StatusDotPill(label = capacity.maxParameterTierLabel, active = true)
                     }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -166,9 +165,14 @@ fun HomeScreen(
                             leadingIcon = { Icon(Icons.Default.Bolt, null, Modifier.size(16.dp)) }
                         )
                         AssistChip(
-                            onClick = onNavigateToMcp,
-                            label = { Text("$runningMcp/${mcpStatuses.size} MCP Ready") },
-                            leadingIcon = { Icon(Icons.Default.Hub, null, Modifier.size(16.dp)) }
+                            onClick = onNavigateToCharacters,
+                            label = { Text("Characters") },
+                            leadingIcon = { Icon(Icons.Default.Person, null, Modifier.size(16.dp)) }
+                        )
+                        AssistChip(
+                            onClick = onNavigateToDevice,
+                            label = { Text("Device Monitor") },
+                            leadingIcon = { Icon(Icons.Default.Memory, null, Modifier.size(16.dp)) }
                         )
                     }
                 }
@@ -195,86 +199,6 @@ fun HomeScreen(
                 }
             }
         }
-
-        item {
-            SectionHeader(
-                title = "Local MCP Servers",
-                actionLabel = "Manage",
-                onAction = onNavigateToMcp
-            )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(mcpStatuses, key = { it.serverId }) { srv ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier
-                            .width(190.dp)
-                            .clickable { onNavigateToMcp() }
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            StatusDotPill(
-                                label = if (srv.isRunning) "In-Process" else "Standby",
-                                active = srv.isRunning
-                            )
-                            Text(srv.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${srv.tools.size} tools ready", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            SectionHeader(
-                title = "Recent Agent Tasks",
-                actionLabel = "Agent Mode",
-                onAction = onNavigateToAgent
-            )
-            if (recentTasks.isEmpty()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("No agent tasks recorded yet.", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Run Agent Mode to chain local files, Excel, PDF, Python, and Gmail drafts.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    recentTasks.take(4).forEach { task ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onNavigateToAgent() }
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(task.status, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
-                                    task.activeTool?.let {
-                                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                                Text(task.prompt, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -285,11 +209,21 @@ fun DeviceMonitorScreen(
     onRefresh: () -> Unit
 ) {
     val usedRamRatio = if (hardware.totalPhysicalRamBytes > 0L) {
-        1f - (hardware.availablePhysicalRamBytes.toFloat() / hardware.totalPhysicalRamBytes.toFloat())
+        (1f - (hardware.availablePhysicalRamBytes.toFloat() / hardware.totalPhysicalRamBytes.toFloat())).coerceIn(0f, 1f)
     } else 0f
     val usedStorageRatio = if (hardware.totalStorageBytes > 0L) {
-        1f - (hardware.freeStorageBytes.toFloat() / hardware.totalStorageBytes.toFloat())
+        (1f - (hardware.freeStorageBytes.toFloat() / hardware.totalStorageBytes.toFloat())).coerceIn(0f, 1f)
     } else 0f
+    val capacity = remember(
+        hardware.totalPhysicalRamBytes,
+        hardware.availablePhysicalRamBytes,
+        hardware.freeStorageBytes,
+        hardware.isLowMemorySystemFlag,
+        hardware.cpuArchitecture,
+        hardware.thermalStatus
+    ) {
+        ModelCompatibilityManager().calculateDeviceCapacity(hardware)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -358,7 +292,7 @@ fun DeviceMonitorScreen(
                     progress = if (hardware.totalStorageBytes > 0L) {
                         (hardware.downloadedModelsStorageBytes.toFloat() / hardware.totalStorageBytes.toFloat()).coerceIn(0f, 1f)
                     } else 0f,
-                    icon = Icons.Default.Hub,
+                    icon = Icons.Default.DeveloperBoard,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -475,15 +409,48 @@ fun DeviceMonitorScreen(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(18.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("device_model_capacity_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Model Capacity Estimate", style = MaterialTheme.typography.titleMedium)
+                        StatusDotPill(label = capacity.maxParameterTierLabel, active = true)
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                    TelemetryRow(
+                        "Nominal Physical DRAM",
+                        "${capacity.nominalPhysicalRamGb} GB (${ModelCompatibilityManager.formatBytes(hardware.totalPhysicalRamBytes)} kernel-usable)"
+                    )
+                    TelemetryRow("Safe Model RAM Budget", ModelCompatibilityManager.formatBytes(capacity.safeModelRamBudgetBytes))
+                    TelemetryRow("Max Weight File Size", ModelCompatibilityManager.formatBytes(capacity.maxEstimatedWeightBytes))
+                    TelemetryRow("Recommended Range", capacity.recommendedParameterRange)
+                    capacity.bottleneckNote?.let { note ->
+                        Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Compatibility Policy Matrix", style = MaterialTheme.typography.titleMedium)
                     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                     PolicyLine("<= 1B", "Allowed on compatible low-memory devices after RAM & storage check.")
-                    PolicyLine("1B – 4B", "Allowed when weight + KV cache + overhead + margin fit physical RAM.")
-                    PolicyLine("4B – 8B", "Requires memory fit plus core count, GPU, and thermal checks.")
-                    PolicyLine("8B – 14B", "Requires >= 12 GB physical RAM and sufficient storage.")
+                    PolicyLine("1B – 5B", "Allowed when weight + KV cache + overhead fit safe physical RAM budget.")
+                    PolicyLine("5B – 8B", "Requires >= 6 GB physical RAM plus core count, GPU, and thermal checks.")
+                    PolicyLine("8B – 14B", "Requires >= 10 GB physical RAM (kernel-carveout aware) and storage headroom.")
                     PolicyLine("32B+", "Hard-blocked unless physical RAM >= 40 GB (virtual RAM excluded), storage fits, and runtime is .litertlm or .gguf.")
                 }
             }

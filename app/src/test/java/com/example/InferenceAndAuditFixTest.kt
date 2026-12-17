@@ -14,11 +14,14 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.agent.AgentActionParser
-import com.example.agent.AgentDecision
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.LocalMindDatabase
+import com.example.documents.DocumentTemplateEngine
+import com.example.documents.ExcelDocumentEngine
+import com.example.documents.PdfDocumentEngine
+import com.example.documents.PowerPointDocumentEngine
+import com.example.documents.WordDocumentEngine
 import com.example.documents.WorkspaceFileManager
 import com.example.hardware.CompatibilityTier
 import com.example.hardware.DeviceHardwareSnapshot
@@ -41,11 +44,6 @@ import com.example.inference.LlamaCppRunner
 import com.example.inference.ModelHeaderDetector
 import com.example.inference.ThermalThrottlePolicy
 import com.example.inference.ThinkTagParser
-import com.example.mcp.FileSystemMcpServer
-import com.example.mcp.LocalMcpServer
-import com.example.mcp.LocalMcpServerManager
-import com.example.mcp.McpToolCallResult
-import com.example.mcp.McpToolDescriptor
 import com.example.ui.ChatUiState
 import com.example.ui.ModelsDiscoveryUiState
 import com.example.ui.screens.AiChatScreen
@@ -202,7 +200,7 @@ class InferenceAndAuditFixTest {
     }
 
     @Test
-    fun `think tag parser prevents empty replies and strips reasoning for agent tool parsing`() {
+    fun `think tag parser prevents empty replies for reasoning models`() {
         // Complete think + visible answer
         val complete = ThinkTagParser.parse("<think>Step 1: check files.</think>\nHere are your files.")
         assertEquals("Step 1: check files.", complete.thinkingText)
@@ -221,15 +219,6 @@ class InferenceAndAuditFixTest {
         assertEquals("", thinkOnly.visibleText)
         assertTrue(thinkOnly.hasAnyContent)
         assertEquals("Calculated 42.", thinkOnly.resolvedDisplayText())
-
-        // Agent parser extracts tool JSON even when model wraps response in <think>...</think>
-        val agentRaw = """
-            <think>I should list workspace files using filesystem_mcp.</think>
-            {"tool": "fs_list", "arguments": {}}
-        """.trimIndent()
-        val decision = AgentActionParser.parseAgentAction(agentRaw)
-        assertTrue(decision is AgentDecision.ToolCall)
-        assertEquals("fs_list", (decision as AgentDecision.ToolCall).tool)
     }
 
     @Test
@@ -250,46 +239,6 @@ class InferenceAndAuditFixTest {
         val hot = ThermalThrottlePolicy.evaluate(fakeSnapshot(thermal = ThermalCondition.CRITICAL, tempC = 47f))
         assertTrue(hot.shouldBlockInference)
         assertNotNull(hot.warningMessage)
-    }
-
-    @Test
-    fun `in-process MCP manager starts filesystem_mcp without localhost ping failures and isolates failing servers`() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val db = Room.inMemoryDatabaseBuilder(context, LocalMindDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        try {
-            val fsServer = FileSystemMcpServer(WorkspaceFileManager(context)) { true }
-            val brokenServer = object : LocalMcpServer {
-                override val serverId: String = "broken_mcp"
-                override val displayName: String = "Broken MCP"
-                override val description: String = "Simulated disabled/failing server"
-                override val preferredPort: Int = 9999
-                override val tools: List<McpToolDescriptor> = emptyList()
-                override suspend fun callTool(
-                    toolName: String,
-                    arguments: Map<String, String>,
-                    confirmed: Boolean
-                ): McpToolCallResult = McpToolCallResult(false, "broken")
-            }
-            val manager = LocalMcpServerManager(
-                servers = listOf(fsServer, brokenServer),
-                mcpDao = db.mcpServerDao()
-            )
-            // Disable broken_mcp; filesystem_mcp MUST still start cleanly and report a warning (not fail the whole task)
-            manager.setServerEnabled("broken_mcp", false)
-
-            val report = manager.startRequiredServersWithReport(setOf("filesystem_mcp", "broken_mcp")).getOrThrow()
-            assertTrue("filesystem_mcp" in report.readyServerIds)
-            assertFalse("broken_mcp" in report.readyServerIds)
-            assertTrue(report.readyTools.any { it.name == "fs_list" })
-            assertTrue(report.warnings.any { it.contains("broken_mcp") })
-
-            val listResult = manager.callToolViaLoopbackMcp("fs_list", emptyMap())
-            assertTrue("Expected filesystem_mcp list to succeed: ${listResult.output}", listResult.success)
-        } finally {
-            db.close()
-        }
     }
 
     @Test
@@ -552,5 +501,166 @@ class InferenceAndAuditFixTest {
         // <think> block hides raw tags and displays visible answer + expandable reasoning toggle
         composeRule.onNodeWithText("The answer is 4.").assertExists()
         composeRule.onNodeWithText("Show reasoning").assertExists()
+    }
+
+    @Test
+    fun `ram and model capacity calculations handle kernel carveout, low free ram, and storage bottlenecks`() {
+        val gb = 1024L * 1024L * 1024L
+        val mb = 1024L * 1024L
+
+        // 1. Kernel DRAM carveout mapping recovers true physical DRAM tier
+        assertEquals(4, compatManager.estimateNominalPhysicalRamGb((3.65 * gb).toLong()))
+        assertEquals(6, compatManager.estimateNominalPhysicalRamGb((5.50 * gb).toLong()))
+        assertEquals(8, compatManager.estimateNominalPhysicalRamGb((7.40 * gb).toLong()))
+        assertEquals(12, compatManager.estimateNominalPhysicalRamGb((11.20 * gb).toLong()))
+        assertEquals(32, compatManager.estimateNominalPhysicalRamGb((30.00 * gb).toLong()))
+
+        // 2. Real 12 GB device reporting 11.2 GiB kernel usable RAM must qualify for 10B Q4_K_M weights (~5.8 GB)
+        val snap12Gb = fakeSnapshot(totalRamGb = 12L, availRamGb = 7L).copy(
+            totalPhysicalRamBytes = (11.2 * gb).toLong(),
+            availablePhysicalRamBytes = (6.6 * gb).toLong()
+        )
+        val tenBillionSpec = ModelSpecForCompatibility(
+            modelId = "org/10B-Q4_K_M-GGUF",
+            displayName = "10B Q4_K_M",
+            architecture = "llama",
+            parameterBillions = 10.0,
+            quantization = "Q4_K_M",
+            weightSizeBytes = (5.4 * gb).toLong(),
+            contextLength = 2048,
+            runtimeFormat = RuntimeFormatSupport.GGUF,
+            primaryArtifactName = "model-Q4_K_M.gguf",
+            requiresConversion = false,
+            supportsGpuBackend = false
+        )
+        val eval12Gb = compatManager.evaluate(tenBillionSpec, snap12Gb, targetContextLength = 2048)
+        assertTrue("12 GB carveout device should allow 10B tier, reasons=${eval12Gb.reasons}", eval12Gb.tier != CompatibilityTier.RED)
+
+        // 3. 4 GB phone must block 5B-8B tier as RED
+        val snap4Gb = fakeSnapshot(totalRamGb = 4L, availRamGb = 2L).copy(
+            totalPhysicalRamBytes = (3.65 * gb).toLong(),
+            availablePhysicalRamBytes = (1.6 * gb).toLong()
+        )
+        val sevenBillionSpec = tenBillionSpec.copy(
+            modelId = "org/7B-Q4_K_M-GGUF",
+            parameterBillions = 7.0,
+            weightSizeBytes = (2.8 * gb).toLong()
+        )
+        assertEquals(CompatibilityTier.RED, compatManager.evaluate(sevenBillionSpec, snap4Gb).tier)
+
+        // 4. Low available RAM (8 GB total, only 350 MB free) must block a 2.6 GB model instead of overriding with 58% total RAM
+        val snapLowFree = fakeSnapshot(totalRamGb = 8L, availRamGb = 1L).copy(
+            availablePhysicalRamBytes = 350L * mb
+        )
+        val mediumSpec = tenBillionSpec.copy(
+            modelId = "org/4B-Q4_K_M-GGUF",
+            parameterBillions = 4.0,
+            weightSizeBytes = (2.6 * gb).toLong()
+        )
+        val lowFreeEval = compatManager.evaluate(mediumSpec, snapLowFree)
+        assertEquals(CompatibilityTier.RED, lowFreeEval.tier)
+        assertTrue(lowFreeEval.effectiveRamBudgetBytes < lowFreeEval.estimatedTotalRuntimeRamBytes)
+
+        // 5. calculateDeviceCapacity reflects storage bottleneck when free storage is smaller than RAM weight budget
+        val tightStorageSnap = fakeSnapshot(totalRamGb = 12L, availRamGb = 8L).copy(
+            freeStorageBytes = 1_500L * mb
+        )
+        val cap = compatManager.calculateDeviceCapacity(tightStorageSnap)
+        assertEquals("8B–14B Eligible", cap.maxParameterTierLabel)
+        assertTrue(cap.maxEstimatedWeightBytes < 1_500L * mb)
+        assertTrue(cap.bottleneckNote.orEmpty().contains("storage", ignoreCase = true))
+    }
+
+    @Test
+    fun `gguf runner validates real path, checks HF size, uses n_ctx 1024 and gpu 0 for large models, and logs diagnostics`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val hw = fakeSnapshot(totalRamGb = 8L, availRamGb = 5L)
+
+        // 1. Reject content:// URI path cleanly
+        val runner = LlamaCppRunner(
+            context = context,
+            sessionFactory = object : LlamaCppRunner.LlamaSessionFactory {
+                override fun openSession(
+                    file: File,
+                    fileUri: String,
+                    attempt: LlamaCppRunner.GgufLoadAttempt,
+                    tokenCallback: (String) -> Unit
+                ): LlamaCppRunner.LlamaSession = throw AssertionError("Should not invoke JNI for content:// URI")
+            },
+            nativeLogCapture = { emptyList() }
+        )
+        val uriRes = runner.loadModel(File("content://media/external/file/42"), InferenceSamplerSettings(), hw)
+        assertTrue(uriRes.isFailure)
+        assertTrue(uriRes.exceptionOrNull()?.message.orEmpty().contains("not a URI", ignoreCase = true))
+
+        // 2. Reject size mismatch vs Hugging Face expectedBytes
+        val dir = Files.createTempDirectory("gguf_diag_test").toFile()
+        try {
+            val ggufFile = File(dir, "wilfred-4b-Q4_K_M.gguf").apply {
+                outputStream().use { out ->
+                    out.write("GGUF".toByteArray(Charsets.US_ASCII))
+                    out.write(ByteArray(2 * 1024 * 1024) { 0x22 })
+                }
+            }
+            val mismatchRes = runner.loadModel(
+                file = ggufFile,
+                settings = InferenceSamplerSettings(contextLength = 1024),
+                hardware = hw,
+                expectedFileSizeBytes = 2_600_000_000L
+            )
+            assertTrue(mismatchRes.isFailure)
+            assertTrue(mismatchRes.exceptionOrNull()?.message.orEmpty().contains("size mismatch", ignoreCase = true))
+
+            // 3. Large >=1.8 GB GGUF attempt schedule prioritizes n_ctx=1024 and n_gpu_layers=0 even when requestedCtx=4096
+            val largeAttempts = LlamaCppRunner.buildLoadAttempts(
+                requestedCtx = 4096,
+                requestedThreads = 4,
+                fileSizeBytes = 2_600_000_000L,
+                hardware = hw
+            )
+            assertTrue(largeAttempts.isNotEmpty())
+            assertEquals(1024, largeAttempts.first().nCtx)
+            assertEquals(0, largeAttempts.first().nGpuLayers)
+            assertTrue(largeAttempts.all { it.nGpuLayers == 0 })
+
+            // 4. Native RNLlamaContext log delta extraction + runner diagnostic logs
+            val errLogs = LlamaCppRunner.extractNativeErrorSummary(
+                beforeLogs = listOf("D/RNLlamaContext: init start"),
+                afterLogs = listOf(
+                    "D/RNLlamaContext: init start",
+                    "E/RNLlama: error loading model architecture: 'custom_4b'"
+                )
+            )
+            assertNotNull(errLogs)
+            assertTrue(errLogs!!.contains("error loading model architecture"))
+
+            // 5. Empty 0-byte file fails descriptor check cleanly and diagnostic logs record load failures
+            val emptyFile = File(dir, "empty.gguf").apply { writeBytes(ByteArray(0)) }
+            val emptyErr = runCatching { LlamaCppRunner.openDetachedReadOnlyFd(emptyFile) }.exceptionOrNull()
+            assertNotNull(emptyErr)
+            assertTrue(emptyErr!!.message.orEmpty().contains("Invalid file descriptor"))
+            assertTrue(runner.getDiagnosticLogs().any { it.contains("size mismatch") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `litert native preloader enforces 64-bit ABI and reports missing native library cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        val abi32Res = LiteRtLmInferenceEngine.ensureLiteRtNativeLibrariesLoaded(
+            context = context,
+            supportedAbis = listOf("armeabi-v7a")
+        )
+        assertTrue(abi32Res.isFailure)
+        assertTrue(abi32Res.exceptionOrNull()?.message.orEmpty().contains("64-bit ABI"))
+
+        val missingOnHostRes = LiteRtLmInferenceEngine.ensureLiteRtNativeLibrariesLoaded(
+            context = context,
+            supportedAbis = listOf("arm64-v8a")
+        )
+        assertTrue(missingOnHostRes.isFailure)
+        assertTrue(missingOnHostRes.exceptionOrNull()?.message.orEmpty().contains("litertlm_jni"))
     }
 }

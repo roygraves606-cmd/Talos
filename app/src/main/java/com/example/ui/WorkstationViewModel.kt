@@ -1,12 +1,10 @@
 package com.example.ui
 
 import android.app.Application
-import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.LocalMindApplication
-import com.example.agent.AgentUiState
 import com.example.character.CharacterMediaSlot
 import com.example.character.CharacterRating
 import com.example.character.LorebookImporter
@@ -14,18 +12,17 @@ import com.example.character.RoleplayCharacterDraft
 import com.example.character.RoleplayPromptEngine
 import com.example.character.StagedCharacterCardImport
 import com.example.character.toDraft
-import com.example.data.local.AgentTaskEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.DownloadHistoryEntity
 import com.example.data.local.DownloadedModelEntity
-import com.example.data.local.McpServerLogEntity
 import com.example.data.local.RoleplayCharacterEntity
 import com.example.data.local.ThemeMode
 import com.example.data.local.WorkstationPreferences
 import com.example.documents.DocumentTemplateType
+import com.example.documents.DownloadedExportResult
+import com.example.documents.WorkspaceDownloadHelper
 import com.example.documents.WorkspaceFileInfo
-import com.example.gmail.GmailAuthState
 import com.example.hardware.CompatibilityReport
 import com.example.hardware.CompatibilityTier
 import com.example.hardware.DeviceHardwareSnapshot
@@ -39,8 +36,6 @@ import com.example.inference.DetectedModelFormat
 import com.example.inference.InferenceRuntimeState
 import com.example.inference.InferenceSamplerSettings
 import com.example.inference.ModelHeaderDetector
-import com.example.mcp.McpServerRuntimeStatus
-import com.example.mcp.McpToolCallResult
 import com.example.security.KeystoreCryptoManager
 import com.example.service.LocalInferenceService
 import kotlinx.coroutines.CancellationException
@@ -62,6 +57,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 enum class ModelDiscoverySource(val label: String) {
     HUGGING_FACE("Hugging Face"),
@@ -111,6 +107,15 @@ data class CharacterStudioUiState(
     val cardImportError: String? = null
 )
 
+data class OpenFileCommand(
+    val id: String = UUID.randomUUID().toString(),
+    val relativePath: String,
+    val uri: Uri,
+    val mimeType: String,
+    val fileName: String,
+    val fallbackFile: File?
+)
+
 class WorkstationViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as LocalMindApplication
@@ -134,17 +139,6 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val inferenceState: StateFlow<InferenceRuntimeState> = app.inferenceEngine.state
-    val mcpStatuses: StateFlow<List<McpServerRuntimeStatus>> = app.mcpServerManager.statuses
-    val mcpLogs: StateFlow<List<McpServerLogEntity>> = app.mcpServerManager.logsFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val agentState: StateFlow<AgentUiState> = app.agentOrchestrator.state
-    val recentAgentTasks: StateFlow<List<AgentTaskEntity>> = app.agentOrchestrator.recentTasksFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val gmailAuthState: StateFlow<GmailAuthState> = app.gmailOAuthManager.authState
 
     private val _modelsUi = MutableStateFlow(ModelsDiscoveryUiState())
     val modelsUi: StateFlow<ModelsDiscoveryUiState> = _modelsUi.asStateFlow()
@@ -192,8 +186,11 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     private val _filePreview = MutableStateFlow<Pair<String, String>?>(null)
     val filePreview: StateFlow<Pair<String, String>?> = _filePreview.asStateFlow()
 
-    private val _mcpToolOutput = MutableStateFlow<McpToolCallResult?>(null)
-    val mcpToolOutput: StateFlow<McpToolCallResult?> = _mcpToolOutput.asStateFlow()
+    private val _exportedDownloads = MutableStateFlow<Map<String, DownloadedExportResult>>(emptyMap())
+    val exportedDownloads: StateFlow<Map<String, DownloadedExportResult>> = _exportedDownloads.asStateFlow()
+
+    private val _pendingOpenFile = MutableStateFlow<OpenFileCommand?>(null)
+    val pendingOpenFile: StateFlow<OpenFileCommand?> = _pendingOpenFile.asStateFlow()
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
@@ -213,20 +210,6 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             _hasHfTokenSaved.value = runCatching {
                 !app.cryptoManager.getSecret(KeystoreCryptoManager.KEY_HF_TOKEN).isNullOrBlank()
             }.getOrDefault(false)
-        }
-        // Auto-refresh workspace files whenever Agent completes a workflow
-        viewModelScope.launch(vmExceptionHandler) {
-            try {
-                app.agentOrchestrator.state.collect { st ->
-                    if (st.status == com.example.agent.AgentRunStatus.COMPLETED) {
-                        refreshWorkspaceFiles()
-                        refreshHardware()
-                    }
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-            }
         }
         // Periodic telemetry refresh every 4 seconds while ViewModel is active
         viewModelScope.launch(vmExceptionHandler) {
@@ -1314,44 +1297,67 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    // ---- Agent Mode ----
+    // ---- Workspace File Export & Open ----
 
-    fun startAgent(prompt: String) {
-        app.agentOrchestrator.startAgentTask(prompt)
-    }
-
-    fun approveAgentAction(approved: Boolean) {
-        app.agentOrchestrator.resolveApproval(approved)
-    }
-
-    fun cancelAgent() {
-        app.agentOrchestrator.cancelCurrentTask()
-    }
-
-    fun clearAgentOutput() {
-        app.agentOrchestrator.clearTaskResult()
-    }
-
-    // ---- MCP Tools ----
-
-    fun toggleMcpServer(serverId: String, enabled: Boolean) {
-        viewModelScope.launch { app.mcpServerManager.setServerEnabled(serverId, enabled) }
-    }
-
-    fun clearMcpLogs() {
-        viewModelScope.launch { app.mcpServerManager.clearLogs() }
-    }
-
-    fun executeMcpToolDirect(toolName: String, args: Map<String, String>, confirmed: Boolean = false) {
-        viewModelScope.launch {
-            val res = app.mcpServerManager.callToolViaLoopbackMcp(toolName, args, confirmed)
-            _mcpToolOutput.value = res
-            refreshWorkspaceFiles()
+    fun downloadWorkspaceFile(relativePath: String, openAfter: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = runCatching { app.workspaceFileManager.resolveSafe(relativePath) }.getOrNull()
+            if (file == null || !file.exists() || !file.isFile) {
+                _snackbarMessage.value = "File not found: $relativePath"
+                return@launch
+            }
+            val res = WorkspaceDownloadHelper.downloadToDeviceDownloads(app, file, relativePath)
+            res.fold(
+                onSuccess = { exported ->
+                    _exportedDownloads.update { it + (relativePath to exported) }
+                    if (openAfter) {
+                        _pendingOpenFile.value = OpenFileCommand(
+                            relativePath = relativePath,
+                            uri = exported.uri,
+                            mimeType = exported.mimeType,
+                            fileName = exported.fileName,
+                            fallbackFile = file
+                        )
+                    }
+                    _snackbarMessage.value = "Downloaded ${exported.fileName} to ${exported.displayLocation}"
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to download ${file.name}"
+                }
+            )
         }
     }
 
-    fun dismissMcpToolOutput() {
-        _mcpToolOutput.value = null
+    fun openWorkspaceFile(relativePath: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = runCatching { app.workspaceFileManager.resolveSafe(relativePath) }.getOrNull()
+            if (file == null || !file.exists() || !file.isFile) {
+                _snackbarMessage.value = "File not found: $relativePath"
+                return@launch
+            }
+            val existing = _exportedDownloads.value[relativePath]
+            val normalizedName = existing?.fileName
+                ?: WorkspaceDownloadHelper.normalizeDownloadFileName(file.name, file)
+            val uri = existing?.uri
+                ?: WorkspaceDownloadHelper.resolveFileProviderUri(app, file)
+                ?: Uri.fromFile(file)
+            val mime = existing?.mimeType ?: WorkspaceDownloadHelper.mimeTypeForFileName(normalizedName)
+            _pendingOpenFile.value = OpenFileCommand(
+                relativePath = relativePath,
+                uri = uri,
+                mimeType = mime,
+                fileName = normalizedName,
+                fallbackFile = file
+            )
+        }
+    }
+
+    fun consumePendingOpenFile() {
+        _pendingOpenFile.value = null
+    }
+
+    fun notifyOpenFileMessage(message: String) {
+        _snackbarMessage.value = message
     }
 
     // ---- Files & Deterministic Templates ----
@@ -1410,7 +1416,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     fun resolveWorkspaceFile(relativePath: String): File = app.workspaceFileManager.resolveSafe(relativePath)
 
-    // ---- Settings & Gmail OAuth ----
+    // ---- Settings ----
 
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch { app.preferencesRepository.setThemeMode(mode) }
@@ -1434,62 +1440,9 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         _snackbarMessage.value = if (trimmed.isEmpty()) "Hugging Face token cleared." else "Hugging Face token encrypted in Android Keystore."
     }
 
-    fun saveGmailClientId(clientId: String) {
-        val trimmed = clientId.trim()
+    fun updateFileDeleteConfirmation(requireDeleteConfirm: Boolean) {
         viewModelScope.launch {
-            app.preferencesRepository.setGmailOAuthClientId(trimmed)
-            app.gmailOAuthManager.updateClientIdAvailability(trimmed)
-            _snackbarMessage.value = if (trimmed.isBlank()) {
-                "Cleared Gmail OAuth Client ID."
-            } else {
-                "Saved Gmail OAuth Client ID."
-            }
-        }
-    }
-
-    fun startGmailOAuth(clientIdOverride: String? = null) {
-        if (preferences.value.offlineMode) {
-            _snackbarMessage.value = "Disable Offline Mode in Settings to connect Gmail."
-            return
-        }
-        val effectiveClientId = (clientIdOverride ?: preferences.value.gmailOAuthClientId).trim()
-        if (effectiveClientId.isEmpty()) {
-            _snackbarMessage.value = "Enter your Google OAuth Client ID in Settings -> Gmail MCP first."
-            return
-        }
-        viewModelScope.launch {
-            app.preferencesRepository.setGmailOAuthClientId(effectiveClientId)
-            app.gmailOAuthManager.updateClientIdAvailability(effectiveClientId)
-            app.gmailOAuthManager.startOAuthFlow(effectiveClientId).onFailure {
-                _snackbarMessage.value = it.message
-            }
-        }
-    }
-
-    fun handleOAuthRedirect(intent: Intent?) {
-        viewModelScope.launch {
-            val res = app.gmailOAuthManager.handleRedirectIntent(intent, preferences.value.gmailOAuthClientId)
-            res.fold(
-                onSuccess = { email -> _snackbarMessage.value = "Gmail connected: $email" },
-                onFailure = { /* Ignore unrelated launch intents */ }
-            )
-        }
-    }
-
-    fun disconnectGmail() {
-        app.gmailOAuthManager.disconnect()
-        _snackbarMessage.value = "Disconnected Gmail account."
-    }
-
-    fun updateSecurityToggles(requireCodeConfirm: Boolean, requireDeleteConfirm: Boolean) {
-        viewModelScope.launch {
-            app.preferencesRepository.setSecurityToggles(requireCodeConfirm, requireDeleteConfirm)
-        }
-    }
-
-    fun updateMaxAgentIterations(iters: Int) {
-        viewModelScope.launch {
-            app.preferencesRepository.setMaxAgentIterations(iters)
+            app.preferencesRepository.setRequireFileDeleteConfirmation(requireDeleteConfirm)
         }
     }
 }

@@ -12,7 +12,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Encrypts and decrypts sensitive tokens (Gmail OAuth tokens, optional Hugging Face token)
+ * Encrypts and decrypts sensitive credentials (optional Hugging Face token)
  * using an AES-256-GCM key stored strictly inside the Android Hardware Keystore.
  */
 class KeystoreCryptoManager(context: Context) {
@@ -93,9 +93,5 @@ class KeystoreCryptoManager(context: Context) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
 
         const val KEY_HF_TOKEN = "hf_access_token"
-        const val KEY_GMAIL_ACCESS_TOKEN = "gmail_access_token"
-        const val KEY_GMAIL_REFRESH_TOKEN = "gmail_refresh_token"
-        const val KEY_GMAIL_TOKEN_EXPIRY = "gmail_token_expiry"
-        const val KEY_GMAIL_ACCOUNT_EMAIL = "gmail_account_email"
     }
 }

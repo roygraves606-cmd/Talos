@@ -16,7 +16,7 @@ import com.example.R
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Foreground service keeping long-running local inference and autonomous agent workflows
+ * Foreground service keeping long-running local inference workflows
  * resilient under Android background execution limits, with user-visible status & stop action.
  */
 class LocalInferenceService : Service() {
@@ -34,7 +34,6 @@ class LocalInferenceService : Service() {
             if (fromNotification) {
                 val app = application as? LocalMindApplication
                 app?.inferenceEngine?.stopGeneration()
-                app?.agentOrchestrator?.cancelCurrentTask()
             }
             // If startForegroundService triggered us before stop, enter foreground briefly
             // inside runCatching so Android never throws ForegroundServiceDidNotStartInTimeException.

@@ -246,7 +246,7 @@ fun HeroWorkstationBanner(
                     text = if (activeModelName != null) {
                         "${backendLabel ?: "CPU"} · 100% On-Device"
                     } else {
-                        "Minimal offline workstation · Load a .litertlm or .gguf model or run local MCP tools"
+                        "Minimal offline workstation · Load a .litertlm or .gguf model to chat offline"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -77,10 +77,11 @@ class ModelDownloadWorker(
             // Continue safely even if OS delays foreground promotion when multiple downloads start
         }
 
-        // Duplicate-file check
+        // Duplicate-file check (only reuse if size matches HF expectedBytes when known and SHA matches)
         if (targetFile.exists() && targetFile.length() > 0L) {
+            val sizeOk = expectedBytes <= 0L || targetFile.length() == expectedBytes
             val shaOk = expectedSha256.isNullOrBlank() || verifySha256(targetFile, expectedSha256)
-            if (shaOk) {
+            if (sizeOk && shaOk) {
                 modelDao.upsert(
                     DownloadedModelEntity(
                         repoId = repoId,
@@ -275,6 +276,35 @@ class ModelDownloadWorker(
                             }
                         }
                     }
+                }
+
+                if (expectedBytes > 0L && downloaded != expectedBytes) {
+                    val mismatchMsg = "Downloaded size ($downloaded bytes) does not match expected size ($expectedBytes bytes)."
+                    android.util.Log.e("LocalMindDownload", "$downloadId: $mismatchMsg")
+                    val keepForResume = downloaded < expectedBytes
+                    if (!keepForResume) {
+                        partFile.delete()
+                    }
+                    historyDao.upsert(
+                        DownloadHistoryEntity(
+                            id = downloadId,
+                            repoId = repoId,
+                            fileName = fileName,
+                            downloadUrl = downloadUrl,
+                            localPath = localPath,
+                            totalBytes = expectedBytes,
+                            downloadedBytes = if (keepForResume) downloaded else 0L,
+                            status = STATUS_FAILED,
+                            errorMessage = if (keepForResume) {
+                                "$mismatchMsg Tap Resume to finish downloading."
+                            } else {
+                                "$mismatchMsg Corrupt file removed."
+                            },
+                            sha256Expected = expectedSha256,
+                            workRequestId = id.toString()
+                        )
+                    )
+                    return Result.failure(Data.Builder().putString(KEY_ERROR, mismatchMsg).build())
                 }
 
                 // SHA-256 verification when checksum available

@@ -3,6 +3,7 @@ package com.example.documents
 import org.w3c.dom.Element
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -281,7 +282,7 @@ class ExcelDocumentEngine {
         return if (rounded == rounded.toLong().toDouble()) {
             rounded.toLong().toString()
         } else {
-            String.format("%.2f", rounded)
+            String.format(Locale.US, "%.2f", rounded)
         }
     }
 
@@ -354,17 +355,17 @@ class ExcelDocumentEngine {
             row.forEachIndexed { cIdx, cell ->
                 val ref = "${colIndexToLetters(cIdx)}$rNum"
                 val styleIdx = if (cell.isHeader || rIdx == 0) 1 else 0
-                val num = cell.value.toDoubleOrNull()
+                val num = cell.value.toDoubleOrNull()?.takeIf { it.isFinite() }
                 if (!cell.formula.isNullOrBlank()) {
                     val f = xmlEscape(cell.formula.removePrefix("="))
-                    val v = xmlEscape(cell.value)
+                    val v = xmlEscape(cell.value.trim())
                     if (num != null) {
                         append("""<c r="$ref" s="$styleIdx"><f>$f</f><v>$v</v></c>""")
                     } else {
                         append("""<c r="$ref" s="$styleIdx" t="str"><f>$f</f><v>$v</v></c>""")
                     }
                 } else if (num != null && !cell.isHeader) {
-                    append("""<c r="$ref" s="$styleIdx"><v>${cell.value}</v></c>""")
+                    append("""<c r="$ref" s="$styleIdx"><v>${cell.value.trim()}</v></c>""")
                 } else {
                     append("""<c r="$ref" s="$styleIdx" t="inlineStr"><is><t>${xmlEscape(cell.value)}</t></is></c>""")
                 }

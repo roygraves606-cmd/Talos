@@ -98,39 +98,3 @@ interface CharacterDao {
     @Query("DELETE FROM roleplay_characters WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
-
-@Dao
-interface AgentTaskDao {
-    @Query("SELECT * FROM agent_tasks ORDER BY updatedAtMs DESC LIMIT 30")
-    fun observeRecent(): Flow<List<AgentTaskEntity>>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entity: AgentTaskEntity)
-
-    @Query("DELETE FROM agent_tasks WHERE id = :id")
-    suspend fun deleteById(id: String)
-}
-
-@Dao
-interface McpServerDao {
-    @Query("SELECT * FROM mcp_server_configs ORDER BY serverId ASC")
-    fun observeConfigs(): Flow<List<McpServerConfigEntity>>
-
-    @Query("SELECT * FROM mcp_server_configs")
-    suspend fun getConfigsOnce(): List<McpServerConfigEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertConfig(config: McpServerConfigEntity)
-
-    @Query("UPDATE mcp_server_configs SET enabled = :enabled WHERE serverId = :serverId")
-    suspend fun setEnabled(serverId: String, enabled: Boolean)
-
-    @Query("SELECT * FROM mcp_server_logs ORDER BY timestampMs DESC, id DESC LIMIT 200")
-    fun observeLogs(): Flow<List<McpServerLogEntity>>
-
-    @Insert
-    suspend fun insertLog(log: McpServerLogEntity)
-
-    @Query("DELETE FROM mcp_server_logs")
-    suspend fun clearLogs()
-}

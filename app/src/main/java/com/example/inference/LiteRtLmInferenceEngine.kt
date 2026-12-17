@@ -110,7 +110,7 @@ class LiteRtLmInferenceEngine(
     @Volatile
     private var activeRawSession: Session? = null
     @Volatile
-    private var activeAgentConversation: Conversation? = null
+    private var activeSingleTurnConversation: Conversation? = null
     @Volatile
     private var useRawSessionMode: Boolean = false
     @Volatile
@@ -162,7 +162,7 @@ class LiteRtLmInferenceEngine(
             mutex.withLock {
                 val loadStartMs = System.currentTimeMillis()
                 val file = File(model.localPath)
-                val fileCheckError = validateModelFileOnDisk(file)
+                val fileCheckError = validateModelFileOnDisk(file, model.fileSizeBytes)
                 if (fileCheckError != null) {
                     _state.update {
                         it.copy(
@@ -271,7 +271,8 @@ class LiteRtLmInferenceEngine(
                         file = file,
                         settings = settings.copy(contextLength = effectiveCtx),
                         hardware = snapshot,
-                        architectureHint = "${model.architecture} ${model.displayName}"
+                        architectureHint = "${model.architecture} ${model.displayName}",
+                        expectedFileSizeBytes = model.fileSizeBytes
                     )
                     return@withContext llamaRes.fold(
                         onSuccess = {
@@ -356,6 +357,25 @@ class LiteRtLmInferenceEngine(
                         memoryPressureWarning = recoveryWarning ?: compat.warnings.firstOrNull(),
                         thermalWarning = thermal.warningMessage,
                         estimatedModelRamBytes = compat.estimatedTotalRuntimeRamBytes
+                    )
+                }
+
+                val nativeLoadRes = ensureLiteRtNativeLibrariesLoaded(context)
+                if (nativeLoadRes.isFailure) {
+                    val errMsg = nativeLoadRes.exceptionOrNull()?.message
+                        ?: "Failed to load LiteRT-LM native runtime library (liblitertlm_jni.so)."
+                    _state.update {
+                        it.copy(
+                            activeModel = null,
+                            activeBackend = null,
+                            isLoading = false,
+                            loadingStatusText = null,
+                            isReady = false,
+                            lastError = errMsg
+                        )
+                    }
+                    return@withContext Result.failure(
+                        nativeLoadRes.exceptionOrNull() ?: IllegalStateException(errMsg)
                     )
                 }
 
@@ -740,13 +760,13 @@ class LiteRtLmInferenceEngine(
         }
     }
 
-    suspend fun generateBlockingForAgent(
+    suspend fun generateSingleTurn(
         prompt: String,
         systemInstruction: String,
         temperature: Double = 0.2,
         topP: Double = 0.9,
         topK: Int = 20,
-        timeoutMs: Long = DEFAULT_AGENT_STEP_TIMEOUT_MS
+        timeoutMs: Long = DEFAULT_SINGLE_TURN_TIMEOUT_MS
     ): Result<String> = withContext(engineDispatcher) {
         mutex.withLock {
             cancelRequested.set(false)
@@ -756,7 +776,7 @@ class LiteRtLmInferenceEngine(
             val snapshot = hardwareDetector.collectSnapshot()
             val thermal = ThermalThrottlePolicy.evaluate(snapshot)
             if (thermal.shouldBlockInference) {
-                val msg = thermal.warningMessage ?: "Device is overheating; agent step paused."
+                val msg = thermal.warningMessage ?: "Device is overheating; generation paused."
                 _state.update { it.copy(thermalWarning = msg, lastError = msg) }
                 return@withContext Result.failure(IllegalStateException(msg))
             }
@@ -800,15 +820,15 @@ class LiteRtLmInferenceEngine(
             return@withContext try {
                 val output = withTimeout(timeoutMs) {
                     if (useRawSessionMode) {
-                        runLiteRtAgentViaRawSession(eng, prompt, systemInstruction, temperature, topP, topK)
+                        runLiteRtSingleTurnViaRawSession(eng, prompt, systemInstruction, temperature, topP, topK)
                     } else {
                         try {
-                            runLiteRtAgentViaConversation(eng, prompt, systemInstruction, temperature, topP, topK)
+                            runLiteRtSingleTurnViaConversation(eng, prompt, systemInstruction, temperature, topP, topK)
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
                             if (isLiteRtTemplateError(t)) {
                                 useRawSessionMode = true
-                                runLiteRtAgentViaRawSession(eng, prompt, systemInstruction, temperature, topP, topK)
+                                runLiteRtSingleTurnViaRawSession(eng, prompt, systemInstruction, temperature, topP, topK)
                             } else {
                                 throw t
                             }
@@ -817,7 +837,7 @@ class LiteRtLmInferenceEngine(
                 }
                 Result.success(output)
             } catch (ce: CancellationException) {
-                runCatching { activeAgentConversation?.cancelProcess() }
+                runCatching { activeSingleTurnConversation?.cancelProcess() }
                 runCatching { activeRawSession?.cancelProcess() }
                 throw ce
             } catch (t: Throwable) {
@@ -825,8 +845,8 @@ class LiteRtLmInferenceEngine(
                 _state.update { it.copy(lastError = friendly) }
                 Result.failure(IllegalStateException(friendly, t))
             } finally {
-                runCatching { activeAgentConversation?.close() }
-                activeAgentConversation = null
+                runCatching { activeSingleTurnConversation?.close() }
+                activeSingleTurnConversation = null
                 runCatching { activeRawSession?.close() }
                 activeRawSession = null
                 _state.update { it.copy(isGenerating = false) }
@@ -834,7 +854,7 @@ class LiteRtLmInferenceEngine(
         }
     }
 
-    private suspend fun runLiteRtAgentViaConversation(
+    private suspend fun runLiteRtSingleTurnViaConversation(
         eng: Engine,
         prompt: String,
         systemInstruction: String,
@@ -842,34 +862,34 @@ class LiteRtLmInferenceEngine(
         topP: Double,
         topK: Int
     ): String {
-        val agentConv = eng.createConversation(
+        val singleConv = eng.createConversation(
             ConversationConfig(
                 systemInstruction = Contents.of(systemInstruction),
                 samplerConfig = buildLiteRtSamplerConfig(temperature, topP, topK)
             )
         )
-        activeAgentConversation = agentConv
+        activeSingleTurnConversation = singleConv
         try {
             val sb = StringBuilder()
-            agentConv.sendMessageAsync(prompt).collect { chunk ->
+            singleConv.sendMessageAsync(prompt).collect { chunk ->
                 if (cancelRequested.get()) {
-                    runCatching { agentConv.cancelProcess() }
-                    throw CancellationException("Agent step cancelled")
+                    runCatching { singleConv.cancelProcess() }
+                    throw CancellationException("Generation cancelled")
                 }
                 if (hardwareDetector.isMemoryCritical()) {
-                    runCatching { agentConv.cancelProcess() }
-                    throw IllegalStateException("Memory pressure critical during agent step.")
+                    runCatching { singleConv.cancelProcess() }
+                    throw IllegalStateException("Memory pressure critical during generation.")
                 }
                 sb.append(extractLiteRtMessageText(chunk))
             }
             return sb.toString()
         } finally {
-            activeAgentConversation = null
-            runCatching { agentConv.close() }
+            activeSingleTurnConversation = null
+            runCatching { singleConv.close() }
         }
     }
 
-    private suspend fun runLiteRtAgentViaRawSession(
+    private suspend fun runLiteRtSingleTurnViaRawSession(
         eng: Engine,
         prompt: String,
         systemInstruction: String,
@@ -897,7 +917,7 @@ class LiteRtLmInferenceEngine(
                     override fun onNext(response: String) {
                         if (cancelRequested.get()) {
                             runCatching { session.cancelProcess() }
-                            done.completeExceptionally(CancellationException("Agent step cancelled"))
+                            done.completeExceptionally(CancellationException("Generation cancelled"))
                             return
                         }
                         sb.append(response)
@@ -929,11 +949,11 @@ class LiteRtLmInferenceEngine(
             llamaCppRunner.cancelGeneration()
         }
         val conv = conversation
-        val agentConv = activeAgentConversation
+        val singleConv = activeSingleTurnConversation
         val rawSess = activeRawSession
         cancelScope.launch {
             runCatching { conv?.cancelProcess() }
-            runCatching { agentConv?.cancelProcess() }
+            runCatching { singleConv?.cancelProcess() }
             runCatching { rawSess?.cancelProcess() }
         }
         _state.update { it.copy(isGenerating = false) }
@@ -1005,7 +1025,7 @@ class LiteRtLmInferenceEngine(
         var attempts = 0
         while (_state.value.isGenerating && attempts < 20) {
             runCatching { conversation?.cancelProcess() }
-            runCatching { activeAgentConversation?.cancelProcess() }
+            runCatching { activeSingleTurnConversation?.cancelProcess() }
             runCatching { activeRawSession?.cancelProcess() }
             if (useLlamaCppRuntime) llamaCppRunner.cancelGeneration()
             delay(50)
@@ -1018,8 +1038,8 @@ class LiteRtLmInferenceEngine(
         rawSessionHistory.clear()
         runCatching { activeRawSession?.close() }
         activeRawSession = null
-        runCatching { activeAgentConversation?.close() }
-        activeAgentConversation = null
+        runCatching { activeSingleTurnConversation?.close() }
+        activeSingleTurnConversation = null
         runCatching { conversation?.close() }
         conversation = null
         runCatching { engine?.close() }
@@ -1082,7 +1102,52 @@ class LiteRtLmInferenceEngine(
 
     companion object {
         const val DEFAULT_GENERATION_TIMEOUT_MS = 180_000L
-        const val DEFAULT_AGENT_STEP_TIMEOUT_MS = 90_000L
+        const val DEFAULT_SINGLE_TURN_TIMEOUT_MS = 90_000L
+        private val liteRtNativeLoaded = AtomicBoolean(false)
+
+        fun ensureLiteRtNativeLibrariesLoaded(
+            context: Context,
+            supportedAbis: List<String> = android.os.Build.SUPPORTED_ABIS?.toList().orEmpty()
+        ): Result<Unit> {
+            if (liteRtNativeLoaded.get()) return Result.success(Unit)
+            val primaryAbi = supportedAbis.firstOrNull().orEmpty()
+            val nativeLibDir = context.applicationInfo?.nativeLibraryDir.orEmpty()
+            val packagedLiteRt = runCatching {
+                val dir = File(nativeLibDir)
+                if (dir.exists() && dir.isDirectory) {
+                    dir.listFiles()?.map { it.name }?.filter {
+                        it.contains("LiteRt", ignoreCase = true) || it.contains("litert", ignoreCase = true)
+                    }?.sorted().orEmpty()
+                } else {
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
+
+            if (primaryAbi.isNotEmpty() && primaryAbi != "arm64-v8a" && primaryAbi != "x86_64") {
+                val msg = "LiteRT-LM requires a 64-bit ABI (arm64-v8a or x86_64); device primary ABI is '$primaryAbi'."
+                runCatching { android.util.Log.e("LocalMindLiteRt", msg) }
+                return Result.failure(UnsatisfiedLinkError(msg))
+            }
+
+            return try {
+                // Preload native libs BEFORE LiteRtLmJni static init calls NativeLibraryLoader.nativeCheckLoaded()
+                runCatching { System.loadLibrary("LiteRt") }
+                System.loadLibrary("litertlm_jni")
+                liteRtNativeLoaded.set(true)
+                runCatching {
+                    android.util.Log.i(
+                        "LocalMindLiteRt",
+                        "Preloaded litertlm_jni | abis=$supportedAbis | dir=$nativeLibDir | libs=$packagedLiteRt"
+                    )
+                }
+                Result.success(Unit)
+            } catch (t: Throwable) {
+                val msg = "Failed to load LiteRT-LM native library (litertlm_jni): ${t.message ?: t::class.java.simpleName}. " +
+                    "ABIs=$supportedAbis, dir=$nativeLibDir, packaged=$packagedLiteRt"
+                runCatching { android.util.Log.e("LocalMindLiteRt", msg, t) }
+                Result.failure(UnsatisfiedLinkError(msg).initCause(t))
+            }
+        }
 
         internal fun resolveEffectiveSamplerParams(
             temperature: Double,
@@ -1132,9 +1197,24 @@ class LiteRtLmInferenceEngine(
             }
         }
 
-        fun validateModelFileOnDisk(file: File): String? {
+        fun validateModelFileOnDisk(file: File, expectedFileSizeBytes: Long = 0L): String? {
+            val rawPath = file.path
+            if (rawPath.startsWith("content:", ignoreCase = true) ||
+                rawPath.contains("content://", ignoreCase = true) ||
+                rawPath.startsWith("http://", ignoreCase = true) ||
+                rawPath.startsWith("https://", ignoreCase = true) ||
+                !file.isAbsolute
+            ) {
+                return "Model path must be a real readable file path, not a URI: '$rawPath'."
+            }
             if (!file.exists() || !file.isFile || file.length() == 0L) {
                 return "Model file missing at ${file.absolutePath}."
+            }
+            if (!file.canRead()) {
+                return "Model file is not readable at ${file.absolutePath}."
+            }
+            if (expectedFileSizeBytes > 0L && file.length() != expectedFileSizeBytes) {
+                return "Model file '${file.name}' size mismatch: on-disk=${file.length()} bytes vs expected=${expectedFileSizeBytes} bytes. Delete and re-download."
             }
             if (file.length() < 1024L * 1024L) {
                 return when (val detected = ModelHeaderDetector.detect(file)) {

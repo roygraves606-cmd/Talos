@@ -171,11 +171,6 @@ object ThinkTagParser {
             isThinkingInProgress = inProgress
         )
     }
-
-    fun stripThinkingForToolParsing(raw: String): String {
-        val parsed = parse(raw)
-        return parsed.visibleText.ifBlank { parsed.thinkingText }
-    }
 }
 
 /**
@@ -431,7 +426,8 @@ interface LocalLlmEngine {
         file: File,
         settings: InferenceSamplerSettings,
         hardware: DeviceHardwareSnapshot,
-        architectureHint: String = ""
+        architectureHint: String = "",
+        expectedFileSizeBytes: Long = 0L
     ): Result<Unit>
 
     fun isLoaded(filePath: String): Boolean

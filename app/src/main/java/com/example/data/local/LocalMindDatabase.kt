@@ -13,12 +13,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DownloadHistoryEntity::class,
         ConversationEntity::class,
         ChatMessageEntity::class,
-        RoleplayCharacterEntity::class,
-        AgentTaskEntity::class,
-        McpServerConfigEntity::class,
-        McpServerLogEntity::class
+        RoleplayCharacterEntity::class
     ],
-    version = 3,
+    version = 5,
     exportSchema = false
 )
 abstract class LocalMindDatabase : RoomDatabase() {
@@ -26,8 +23,6 @@ abstract class LocalMindDatabase : RoomDatabase() {
     abstract fun downloadHistoryDao(): DownloadHistoryDao
     abstract fun conversationDao(): ConversationDao
     abstract fun characterDao(): CharacterDao
-    abstract fun agentTaskDao(): AgentTaskDao
-    abstract fun mcpServerDao(): McpServerDao
 
     companion object {
         @Volatile
@@ -98,6 +93,19 @@ abstract class LocalMindDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS `mcp_server_configs`")
+                db.execSQL("DROP TABLE IF EXISTS `mcp_server_logs`")
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS `agent_tasks`")
+            }
+        }
+
         fun getInstance(context: Context): LocalMindDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -105,7 +113,7 @@ abstract class LocalMindDatabase : RoomDatabase() {
                     LocalMindDatabase::class.java,
                     "localmind_workstation.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()

@@ -3,4 +3,7 @@
     <string name="workstation_subtitle">Offline On-Device AI Workstation</string>
     <string name="notification_channel_inference">Local AI Inference</string>
     <string name="notification_channel_downloads">Model Downloads</string>
+    <string name="action_download">Download</string>
+    <string name="action_open">Open</string>
+    <string name="saved_to_downloads">Saved to Downloads/LocalMind</string>
 </resources>

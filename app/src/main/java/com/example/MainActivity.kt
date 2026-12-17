@@ -1,7 +1,6 @@
 package com.example
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
@@ -41,11 +40,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Person
@@ -105,16 +102,16 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.local.ThemeMode
+import com.example.documents.OpenFileOutcome
+import com.example.documents.WorkspaceDownloadHelper
 import com.example.hardware.ModelCompatibilityManager
 import com.example.inference.InferenceRuntimeState
 import com.example.ui.WorkstationViewModel
-import com.example.ui.screens.AgentModeScreen
 import com.example.ui.screens.AiChatScreen
 import com.example.ui.screens.CharactersScreen
 import com.example.ui.screens.DeviceMonitorScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.HomeScreen
-import com.example.ui.screens.McpToolsScreen
 import com.example.ui.screens.ModelsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.LocalMindTheme
@@ -125,8 +122,6 @@ import kotlinx.serialization.Serializable
 @Serializable data object AiChatRoute
 @Serializable data object CharactersRoute
 @Serializable data object ModelsRoute
-@Serializable data object AgentModeRoute
-@Serializable data object McpToolsRoute
 @Serializable data object FilesRoute
 @Serializable data object DeviceMonitorRoute
 @Serializable data object SettingsRoute
@@ -145,8 +140,6 @@ private val WORKSTATION_DESTINATIONS = listOf(
     NavDestinationItem(AiChatRoute, "AI Chat", "Chat", Icons.AutoMirrored.Filled.Chat, "nav_chat", true),
     NavDestinationItem(CharactersRoute, "Characters", "Chars", Icons.Default.Person, "nav_characters", true),
     NavDestinationItem(ModelsRoute, "Models", "Models", Icons.Default.DeveloperBoard, "nav_models", true),
-    NavDestinationItem(AgentModeRoute, "Agent Mode", "Agent", Icons.Default.AutoAwesome, "nav_agent", true),
-    NavDestinationItem(McpToolsRoute, "MCP Tools", "MCP", Icons.Default.Hub, "nav_mcp", false),
     NavDestinationItem(FilesRoute, "Files", "Files", Icons.Default.Folder, "nav_files", false),
     NavDestinationItem(DeviceMonitorRoute, "Device Monitor", "Device", Icons.Default.Memory, "nav_device", false),
     NavDestinationItem(SettingsRoute, "Settings", "Settings", Icons.Default.Settings, "nav_settings", false)
@@ -159,7 +152,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        viewModel.handleOAuthRedirect(intent)
 
         setContent {
             val prefs by viewModel.preferences.collectAsStateWithLifecycle()
@@ -187,12 +179,6 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        viewModel.handleOAuthRedirect(intent)
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -211,10 +197,6 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
     val downloadedModels by viewModel.downloadedModels.collectAsStateWithLifecycle()
     val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
     val inferenceState by viewModel.inferenceState.collectAsStateWithLifecycle()
-    val mcpStatuses by viewModel.mcpStatuses.collectAsStateWithLifecycle()
-    val mcpLogs by viewModel.mcpLogs.collectAsStateWithLifecycle()
-    val agentState by viewModel.agentState.collectAsStateWithLifecycle()
-    val recentTasks by viewModel.recentAgentTasks.collectAsStateWithLifecycle()
     val modelsUi by viewModel.modelsUi.collectAsStateWithLifecycle()
     val chatUi by viewModel.chatUi.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
@@ -225,10 +207,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
     val activeMessages by viewModel.activeMessages.collectAsStateWithLifecycle()
     val workspaceFiles by viewModel.workspaceFiles.collectAsStateWithLifecycle()
     val filePreview by viewModel.filePreview.collectAsStateWithLifecycle()
-    val mcpToolOutput by viewModel.mcpToolOutput.collectAsStateWithLifecycle()
+    val exportedDownloads by viewModel.exportedDownloads.collectAsStateWithLifecycle()
+    val pendingOpenFile by viewModel.pendingOpenFile.collectAsStateWithLifecycle()
     val snackbarMsg by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val hasHfToken by viewModel.hasHfTokenSaved.collectAsStateWithLifecycle()
-    val gmailAuth by viewModel.gmailAuthState.collectAsStateWithLifecycle()
 
     val notificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -242,6 +224,22 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(pendingOpenFile) {
+        pendingOpenFile?.let { cmd ->
+            viewModel.consumePendingOpenFile()
+            val openRes = WorkspaceDownloadHelper.openExportedFile(
+                context = context,
+                uri = cmd.uri,
+                mimeType = cmd.mimeType,
+                fileName = cmd.fileName,
+                fallbackFile = cmd.fallbackFile
+            )
+            if (openRes.outcome != OpenFileOutcome.OPENED && !openRes.message.isNullOrBlank()) {
+                viewModel.notifyOpenFileMessage(openRes.message)
             }
         }
     }
@@ -392,12 +390,6 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                             Icon(Icons.Default.Folder, contentDescription = "Files")
                                         }
                                         IconButton(
-                                            onClick = { navigateTo(McpToolsRoute) },
-                                            modifier = Modifier.testTag("top_mcp_btn")
-                                        ) {
-                                            Icon(Icons.Default.Hub, contentDescription = "MCP Tools")
-                                        }
-                                        IconButton(
                                             onClick = { navigateTo(DeviceMonitorRoute) },
                                             modifier = Modifier.testTag("top_device_btn")
                                         ) {
@@ -460,13 +452,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                             HomeScreen(
                                 hardware = hardware,
                                 inferenceState = inferenceState,
-                                mcpStatuses = mcpStatuses,
-                                recentTasks = recentTasks,
                                 offlineMode = prefs.offlineMode,
                                 onNavigateToModels = { navigateTo(ModelsRoute) },
                                 onNavigateToChat = { navigateTo(AiChatRoute) },
-                                onNavigateToAgent = { navigateTo(AgentModeRoute) },
-                                onNavigateToMcp = { navigateTo(McpToolsRoute) },
+                                onNavigateToCharacters = { navigateTo(CharactersRoute) },
                                 onNavigateToDevice = { navigateTo(DeviceMonitorRoute) },
                                 onQuickCreateTemplate = { tpl ->
                                     viewModel.generateTemplateDocument(tpl)
@@ -558,34 +547,6 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onDismissOllamaError = viewModel::clearOllamaError
                             )
                         }
-                        composable<AgentModeRoute> {
-                            AgentModeScreen(
-                                agentState = agentState,
-                                recentTasks = recentTasks,
-                                downloadedModels = downloadedModels,
-                                inferenceState = inferenceState,
-                                onLoadModel = viewModel::loadModel,
-                                onStartAgent = viewModel::startAgent,
-                                onApproveAction = viewModel::approveAgentAction,
-                                onCancelAgent = viewModel::cancelAgent,
-                                onClearAgent = viewModel::clearAgentOutput,
-                                onOpenFiles = { navigateTo(FilesRoute) },
-                                onGoToModels = { navigateTo(ModelsRoute) }
-                            )
-                        }
-                        composable<McpToolsRoute> {
-                            McpToolsScreen(
-                                statuses = mcpStatuses,
-                                logs = mcpLogs,
-                                toolOutput = mcpToolOutput,
-                                gmailAuthState = gmailAuth,
-                                onToggleServer = viewModel::toggleMcpServer,
-                                onExecuteTool = viewModel::executeMcpToolDirect,
-                                onDismissToolOutput = viewModel::dismissMcpToolOutput,
-                                onClearLogs = viewModel::clearMcpLogs,
-                                onOpenSettings = { navigateTo(SettingsRoute) }
-                            )
-                        }
                         composable<FilesRoute> {
                             FilesScreen(
                                 files = workspaceFiles,
@@ -596,7 +557,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onGenerateTemplate = { tpl -> viewModel.generateTemplateDocument(tpl) },
                                 onPreviewFile = viewModel::previewWorkspaceFile,
                                 onClosePreview = viewModel::closeFilePreview,
-                                onDeleteFile = viewModel::deleteWorkspaceFile
+                                onDeleteFile = viewModel::deleteWorkspaceFile,
+                                exportedDownloads = exportedDownloads,
+                                onDownloadFile = { item -> viewModel.downloadWorkspaceFile(item.relativePath, openAfter = false) },
+                                onOpenFile = { item -> viewModel.openWorkspaceFile(item.relativePath) }
                             )
                         }
                         composable<DeviceMonitorRoute> {
@@ -610,15 +574,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                             SettingsScreen(
                                 prefs = prefs,
                                 hasHfTokenSaved = hasHfToken,
-                                gmailAuthState = gmailAuth,
                                 onSetTheme = viewModel::setThemeMode,
                                 onSetOfflineMode = viewModel::setOfflineMode,
                                 onSaveHfToken = viewModel::saveHuggingFaceToken,
-                                onSaveGmailClientId = viewModel::saveGmailClientId,
-                                onStartGmailOAuth = { clientId -> viewModel.startGmailOAuth(clientId) },
-                                onDisconnectGmail = viewModel::disconnectGmail,
-                                onUpdateSecurityToggles = viewModel::updateSecurityToggles,
-                                onUpdateMaxIterations = viewModel::updateMaxAgentIterations
+                                onUpdateFileDeleteConfirmation = viewModel::updateFileDeleteConfirmation
                             )
                         }
                     }

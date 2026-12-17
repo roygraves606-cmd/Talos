@@ -217,8 +217,9 @@ fun ModelsScreen(
             val compat = remember(model.repoId, model.fileSizeBytes, availableRamBytes, totalRamBytes) {
                 evaluateLocalCompatibility(model)
             }
-            val ramRatio = if (compat.availablePhysicalRamBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
-                (compat.estimatedTotalRuntimeRamBytes.toFloat() / compat.availablePhysicalRamBytes.toFloat()).coerceIn(0f, 1f)
+            val budgetBytes = compat.effectiveRamBudgetBytes.takeIf { it > 0L } ?: compat.availablePhysicalRamBytes
+            val ramRatio = if (budgetBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
+                (compat.estimatedTotalRuntimeRamBytes.toFloat() / budgetBytes.toFloat()).coerceIn(0f, 1f)
             } else 0f
 
             Surface(
@@ -830,8 +831,9 @@ fun ModelsScreen(
             val compat = model.compatibility
             val org = model.repoId.substringBefore("/", missingDelimiterValue = "community")
             val shortName = model.repoId.substringAfter("/", missingDelimiterValue = model.displayName)
-            val ramRatio = if (compat != null && compat.availablePhysicalRamBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
-                (compat.estimatedTotalRuntimeRamBytes.toFloat() / compat.availablePhysicalRamBytes.toFloat()).coerceIn(0f, 1f)
+            val budgetBytes = compat?.let { it.effectiveRamBudgetBytes.takeIf { b -> b > 0L } ?: it.availablePhysicalRamBytes } ?: 0L
+            val ramRatio = if (compat != null && budgetBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
+                (compat.estimatedTotalRuntimeRamBytes.toFloat() / budgetBytes.toFloat()).coerceIn(0f, 1f)
             } else 0f
             val ggufCount = model.files.count { it.isRunnableGguf }
             val sizeLabel = ModelCompatibilityManager.formatModelSizeOrUnknown(model.selectedRuntimeFile?.sizeBytes)
@@ -1494,8 +1496,9 @@ private fun OllamaSourcePanel(
 
         discoveryState.ollamaPreview?.let { preview ->
             val compat = preview.compatibility
-            val ramRatio = if (compat.availablePhysicalRamBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
-                (compat.estimatedTotalRuntimeRamBytes.toFloat() / compat.availablePhysicalRamBytes.toFloat()).coerceIn(0f, 1f)
+            val budgetBytes = compat.effectiveRamBudgetBytes.takeIf { it > 0L } ?: compat.availablePhysicalRamBytes
+            val ramRatio = if (budgetBytes > 0L && compat.estimatedTotalRuntimeRamBytes > 0L) {
+                (compat.estimatedTotalRuntimeRamBytes.toFloat() / budgetBytes.toFloat()).coerceIn(0f, 1f)
             } else 0f
 
             Surface(

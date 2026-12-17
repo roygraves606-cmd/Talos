@@ -100,34 +100,3 @@ data class ChatMessageEntity(
     val inferenceMs: Long = 0L,
     val createdAtMs: Long = System.currentTimeMillis()
 )
-
-@Entity(tableName = "agent_tasks")
-data class AgentTaskEntity(
-    @PrimaryKey val id: String,
-    val prompt: String,
-    val status: String,
-    val activeTool: String?,
-    val stepsJson: String,
-    val logsJson: String,
-    val resultSummary: String?,
-    val createdAtMs: Long = System.currentTimeMillis(),
-    val updatedAtMs: Long = System.currentTimeMillis()
-)
-
-@Entity(tableName = "mcp_server_configs")
-data class McpServerConfigEntity(
-    @PrimaryKey val serverId: String,
-    val displayName: String,
-    val enabled: Boolean,
-    val preferredPort: Int,
-    val description: String
-)
-
-@Entity(tableName = "mcp_server_logs")
-data class McpServerLogEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val serverId: String,
-    val level: String,
-    val message: String,
-    val timestampMs: Long = System.currentTimeMillis()
-)
