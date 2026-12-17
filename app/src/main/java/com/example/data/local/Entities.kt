@@ -48,6 +48,7 @@ data class ConversationEntity(
     val systemPrompt: String,
     val characterId: Long? = null,
     val userPersonaName: String = "User",
+    val isHidden: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )
@@ -98,5 +99,6 @@ data class ChatMessageEntity(
     val content: String,
     val tokenCount: Int = 0,
     val inferenceMs: Long = 0L,
+    val isHidden: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis()
 )

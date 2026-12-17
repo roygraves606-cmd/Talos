@@ -205,6 +205,9 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
     val characters by viewModel.characters.collectAsStateWithLifecycle()
     val characterStudio by viewModel.characterStudio.collectAsStateWithLifecycle()
     val activeMessages by viewModel.activeMessages.collectAsStateWithLifecycle()
+    val activeHiddenCount by viewModel.activeHiddenMessageCount.collectAsStateWithLifecycle()
+    val totalHiddenMessageCount by viewModel.totalHiddenMessageCount.collectAsStateWithLifecycle()
+    val totalHiddenThreadCount by viewModel.totalHiddenThreadCount.collectAsStateWithLifecycle()
     val workspaceFiles by viewModel.workspaceFiles.collectAsStateWithLifecycle()
     val filePreview by viewModel.filePreview.collectAsStateWithLifecycle()
     val exportedDownloads by viewModel.exportedDownloads.collectAsStateWithLifecycle()
@@ -472,10 +475,19 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 inferenceState = inferenceState,
                                 activeCharacter = activeChatCharacter,
                                 activeConversation = activeConversation,
+                                activeHiddenCount = activeHiddenCount,
+                                totalHiddenMessageCount = totalHiddenMessageCount,
+                                totalHiddenThreadCount = totalHiddenThreadCount,
                                 onCycleAlternateFirstMessage = viewModel::cycleAlternateFirstMessage,
                                 onUpdateUserPersonaName = viewModel::updateActiveUserPersonaName,
                                 onNewConversation = viewModel::createNewConversation,
                                 onSelectConversation = viewModel::selectConversation,
+                                onHideChatMessages = viewModel::hideCurrentChatMessages,
+                                onHideConversationThread = viewModel::hideCurrentConversationThread,
+                                onClearCurrentChat = viewModel::clearCurrentChatHistory,
+                                onClearAllHistory = viewModel::clearAllChatsAndThreads,
+                                onDeleteAllHiddenHistory = viewModel::deleteAllHiddenHistory,
+                                onDeleteConversation = viewModel::deleteConversationThread,
                                 onLoadModel = viewModel::loadModel,
                                 onUpdateSettings = viewModel::updateChatSettings,
                                 onSendMessage = viewModel::sendChatMessage,
@@ -537,6 +549,8 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onPauseDownload = viewModel::pauseDownload,
                                 onResumeDownload = viewModel::resumeDownload,
                                 onCancelDownload = viewModel::cancelDownload,
+                                onDeleteDownloadHistory = viewModel::deleteDownloadHistory,
+                                onClearDownloadHistory = viewModel::clearDownloadHistory,
                                 onLoadModel = viewModel::loadModel,
                                 onUnloadModel = viewModel::unloadActiveModel,
                                 onDeleteModel = viewModel::deleteDownloadedModel,

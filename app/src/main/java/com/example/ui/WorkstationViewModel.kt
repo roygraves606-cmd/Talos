@@ -146,7 +146,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     private val _chatUi = MutableStateFlow(ChatUiState())
     val chatUi: StateFlow<ChatUiState> = _chatUi.asStateFlow()
 
-    val conversations: StateFlow<List<ConversationEntity>> = db.conversationDao().observeAll()
+    val conversations: StateFlow<List<ConversationEntity>> = db.conversationDao().observeVisible()
         .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -175,10 +175,28 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         .flatMapLatest { state ->
             val cid = state.activeConversationId
             if (cid == null) flowOf(emptyList())
-            else db.conversationDao().observeMessages(cid).catch { emit(emptyList()) }
+            else db.conversationDao().observeVisibleMessages(cid).catch { emit(emptyList()) }
         }
         .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeHiddenMessageCount: StateFlow<Int> = _chatUi
+        .flatMapLatest { state ->
+            val cid = state.activeConversationId
+            if (cid == null) flowOf(0)
+            else db.conversationDao().observeHiddenMessageCount(cid).catch { emit(0) }
+        }
+        .catch { emit(0) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val totalHiddenMessageCount: StateFlow<Int> = db.conversationDao().observeTotalHiddenMessageCount()
+        .catch { emit(0) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val totalHiddenThreadCount: StateFlow<Int> = db.conversationDao().observeTotalHiddenThreadCount()
+        .catch { emit(0) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     private val _workspaceFiles = MutableStateFlow<List<WorkspaceFileInfo>>(emptyList())
     val workspaceFiles: StateFlow<List<WorkspaceFileInfo>> = _workspaceFiles.asStateFlow()
@@ -241,10 +259,10 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             } catch (_: Throwable) {
             }
         }
-        // Ensure at least one conversation exists
+        // Ensure at least one visible conversation exists and activeConversationId stays valid
         viewModelScope.launch(vmExceptionHandler) {
             try {
-                val existing = db.conversationDao().observeAll()
+                val existing = db.conversationDao().observeVisible()
                 existing.collect { list ->
                     if (list.isEmpty()) {
                         val newId = db.conversationDao().insert(
@@ -254,13 +272,21 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                                 systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT
                             )
                         )
-                        _chatUi.update { it.copy(activeConversationId = newId) }
-                    } else if (_chatUi.value.activeConversationId == null) {
                         _chatUi.update {
                             it.copy(
-                                activeConversationId = list.first().id,
-                                systemPrompt = list.first().systemPrompt
+                                activeConversationId = newId,
+                                systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT
                             )
+                        }
+                    } else {
+                        val currentId = _chatUi.value.activeConversationId
+                        if (currentId == null || list.none { it.id == currentId }) {
+                            _chatUi.update {
+                                it.copy(
+                                    activeConversationId = list.first().id,
+                                    systemPrompt = list.first().systemPrompt
+                                )
+                            }
                         }
                     }
                 }
@@ -547,6 +573,24 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch { app.downloadManager.cancelDownload(item) }
     }
 
+    fun deleteDownloadHistory(item: DownloadHistoryEntity) {
+        viewModelScope.launch {
+            app.downloadManager.deleteDownloadHistoryEntry(item)
+            _snackbarMessage.value = "Removed ${item.fileName} from download history."
+        }
+    }
+
+    fun clearDownloadHistory() {
+        viewModelScope.launch {
+            val removed = app.downloadManager.clearDownloadHistory()
+            _snackbarMessage.value = if (removed > 0) {
+                "Cleared $removed download history entry(s)."
+            } else {
+                "Only active downloads remain in queue."
+            }
+        }
+    }
+
     fun deleteDownloadedModel(model: DownloadedModelEntity) {
         viewModelScope.launch {
             if (inferenceState.value.activeModel?.repoId == model.repoId) {
@@ -666,6 +710,198 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun hideCurrentChatMessages() {
+        val cid = _chatUi.value.activeConversationId ?: return
+        viewModelScope.launch {
+            val visibleCount = withContext(Dispatchers.IO) {
+                val count = db.conversationDao().getMessagesOnce(cid).count { !it.isHidden }
+                db.conversationDao().hideMessagesInConversation(cid)
+                count
+            }
+            _chatUi.update { it.copy(streamingReply = "", error = null) }
+            _snackbarMessage.value = if (visibleCount > 0) {
+                "Hidden $visibleCount message(s) from UI; kept in AI memory."
+            } else {
+                "No visible messages to hide."
+            }
+        }
+    }
+
+    fun hideCurrentConversationThread() {
+        val cid = _chatUi.value.activeConversationId ?: return
+        viewModelScope.launch {
+            if (inferenceState.value.isGenerating) {
+                stopChatGeneration()
+            }
+            val now = System.currentTimeMillis()
+            val nextVisible = withContext(Dispatchers.IO) {
+                db.conversationDao().hideMessagesInConversation(cid)
+                db.conversationDao().hideConversation(cid, now)
+                conversations.value.firstOrNull { it.id != cid && !it.isHidden }
+            }
+            lastLiveChatConvId = null
+            _chatUi.update {
+                it.copy(
+                    activeConversationId = nextVisible?.id,
+                    systemPrompt = nextVisible?.systemPrompt ?: InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT,
+                    streamingReply = "",
+                    error = null
+                )
+            }
+            app.inferenceEngine.resetConversation(
+                InferenceSamplerSettings(
+                    systemPrompt = nextVisible?.systemPrompt ?: InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength
+                )
+            )
+            _snackbarMessage.value = "Thread hidden from UI; character memory preserved."
+        }
+    }
+
+    fun clearCurrentChatHistory(deleteHidden: Boolean) {
+        val cid = _chatUi.value.activeConversationId ?: return
+        viewModelScope.launch {
+            if (inferenceState.value.isGenerating) {
+                stopChatGeneration()
+            }
+            withContext(Dispatchers.IO) {
+                if (deleteHidden) {
+                    db.conversationDao().clearMessages(cid)
+                } else {
+                    db.conversationDao().clearVisibleMessages(cid)
+                }
+            }
+            lastLiveChatConvId = null
+            _chatUi.update { it.copy(streamingReply = "", error = null) }
+            app.inferenceEngine.resetConversation(
+                InferenceSamplerSettings(
+                    systemPrompt = _chatUi.value.systemPrompt,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength
+                )
+            )
+            _snackbarMessage.value = if (deleteHidden) {
+                "Cleared current chat and hidden history."
+            } else {
+                "Cleared visible messages; hidden history kept in AI memory."
+            }
+        }
+    }
+
+    fun clearAllChatsAndThreads(deleteHidden: Boolean) {
+        viewModelScope.launch {
+            if (inferenceState.value.isGenerating) {
+                stopChatGeneration()
+            }
+            val newId = withContext(Dispatchers.IO) {
+                val now = System.currentTimeMillis()
+                if (deleteHidden) {
+                    db.conversationDao().deleteAllMessages()
+                    db.conversationDao().deleteAllConversations()
+                } else {
+                    db.conversationDao().deleteAllVisibleMessages()
+                    db.conversationDao().markConversationsWithHiddenMessagesAsHidden(now)
+                    db.conversationDao().deleteAllVisibleConversations()
+                }
+                db.conversationDao().insert(
+                    ConversationEntity(
+                        title = "Local Session 1",
+                        modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
+                        systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT,
+                        createdAtMs = now,
+                        updatedAtMs = now
+                    )
+                )
+            }
+            lastLiveChatConvId = null
+            _chatUi.update {
+                it.copy(
+                    activeConversationId = newId,
+                    systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT,
+                    streamingReply = "",
+                    error = null
+                )
+            }
+            app.inferenceEngine.resetConversation(
+                InferenceSamplerSettings(
+                    systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength
+                )
+            )
+            _snackbarMessage.value = if (deleteHidden) {
+                "Cleared all chats, threads, and hidden history."
+            } else {
+                "Cleared all visible chats and threads; hidden history preserved."
+            }
+        }
+    }
+
+    fun deleteAllHiddenHistory() {
+        viewModelScope.launch {
+            if (inferenceState.value.isGenerating) {
+                stopChatGeneration()
+            }
+            val cid = _chatUi.value.activeConversationId
+            withContext(Dispatchers.IO) {
+                db.conversationDao().deleteAllHiddenMessages()
+                db.conversationDao().deleteAllHiddenConversations()
+            }
+            lastLiveChatConvId = null
+            val visibleMsgs = if (cid != null) {
+                withContext(Dispatchers.IO) {
+                    db.conversationDao().getMessagesOnce(cid).filter { !it.isHidden }
+                }
+            } else {
+                emptyList()
+            }
+            val greeting = visibleMsgs.singleOrNull { it.role == "assistant" }?.content
+            app.inferenceEngine.resetConversation(
+                settings = InferenceSamplerSettings(
+                    systemPrompt = _chatUi.value.systemPrompt,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength
+                ),
+                initialAssistantGreeting = greeting
+            )
+            _snackbarMessage.value = "Deleted all hidden history from storage and memory."
+        }
+    }
+
+    fun deleteConversationThread(conv: ConversationEntity) {
+        viewModelScope.launch {
+            if (inferenceState.value.isGenerating && _chatUi.value.activeConversationId == conv.id) {
+                stopChatGeneration()
+            }
+            withContext(Dispatchers.IO) {
+                db.conversationDao().deleteById(conv.id)
+            }
+            if (_chatUi.value.activeConversationId == conv.id) {
+                lastLiveChatConvId = null
+                _chatUi.update { it.copy(activeConversationId = null, streamingReply = "", error = null) }
+                app.inferenceEngine.resetConversation(
+                    InferenceSamplerSettings(
+                        systemPrompt = InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT,
+                        temperature = _chatUi.value.temperature,
+                        topP = _chatUi.value.topP,
+                        topK = _chatUi.value.topK,
+                        contextLength = _chatUi.value.contextLength
+                    )
+                )
+            }
+            _snackbarMessage.value = "Deleted thread \"${conv.title}\"."
+        }
+    }
+
     fun sendChatMessage(text: String) {
         val trimmed = text.trim()
         val cid = _chatUi.value.activeConversationId ?: return
@@ -682,6 +918,10 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             val priorMessages = db.conversationDao().getMessagesOnce(cid)
             val conv = db.conversationDao().getById(cid)
             val characterDraft = conv?.characterId?.let { db.characterDao().getById(it)?.toDraft() }
+            val hiddenCharacterMessages = conv?.characterId?.let { charId ->
+                db.conversationDao().getHiddenCharacterMessages(charId)
+                    .filter { it.conversationId != cid }
+            }.orEmpty()
             val userName = conv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User"
             val currentEpoch = inferenceState.value.conversationEpoch
             val needsHistoryReplay = priorMessages.isNotEmpty() &&
@@ -690,58 +930,18 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             db.conversationDao().insertMessage(
                 ChatMessageEntity(conversationId = cid, role = "user", content = trimmed, createdAtMs = now)
             )
-            if (priorMessages.isEmpty() && conv?.characterId == null) {
+            if (priorMessages.none { !it.isHidden } && conv?.characterId == null) {
                 db.conversationDao().updateTitleAndTime(cid, trimmed.take(36), now)
             }
 
-            // Build clean user prompt with matched Lorebook & compact history replay when needed.
-            // Avoid wrapping normal user turns in "User:" prefixes that can trigger stop tokens.
-            val promptForModel = buildString {
-                if (characterDraft != null) {
-                    val recentTexts = priorMessages.takeLast(6).map { it.content } + trimmed
-                    val matchedLore = RoleplayPromptEngine.matchLorebookEntries(
-                        lorebook = characterDraft.lorebook,
-                        recentMessagesAndPrompt = recentTexts
-                    )
-                    if (matchedLore.isNotEmpty()) {
-                        append("[World Context:\n")
-                        matchedLore.take(3).forEach { lore ->
-                            append("- ")
-                                .append(lore.key.trim())
-                                .append(": ")
-                                .append(
-                                    RoleplayPromptEngine.replaceMacros(
-                                        lore.value.trim(),
-                                        characterDraft.effectiveCharName,
-                                        userName
-                                    ).take(220)
-                                )
-                                .append("\n")
-                        }
-                        append("]\n\n")
-                    }
-                }
-                if (needsHistoryReplay && priorMessages.any { it.role == "user" }) {
-                    append("[Recent Conversation:\n")
-                    priorMessages.takeLast(4).forEach { m ->
-                        val speaker = if (m.role == "user") userName else (characterDraft?.effectiveCharName ?: "Assistant")
-                        append(speaker).append(": ").append(m.content.take(300)).append("\n")
-                    }
-                    append("]\n\n")
-                }
-                if (characterDraft != null && characterDraft.postHistoryInstructions.isNotBlank()) {
-                    append("[Instruction: ")
-                    append(
-                        RoleplayPromptEngine.replaceMacros(
-                            characterDraft.postHistoryInstructions,
-                            characterDraft.effectiveCharName,
-                            userName
-                        ).take(280)
-                    )
-                    append("]\n\n")
-                }
-                append(trimmed)
-            }
+            val promptForModel = buildModelPromptWithHistory(
+                userText = trimmed,
+                characterDraft = characterDraft,
+                userName = userName,
+                priorMessages = priorMessages,
+                hiddenCharacterMessages = hiddenCharacterMessages,
+                needsHistoryReplay = needsHistoryReplay
+            )
 
             _chatUi.update { it.copy(streamingReply = "", error = null) }
             val startMs = System.currentTimeMillis()
@@ -1265,7 +1465,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             conv.userPersonaName
         ).trim()
         viewModelScope.launch {
-            val msgs = db.conversationDao().getMessagesOnce(conv.id)
+            val msgs = db.conversationDao().getMessagesOnce(conv.id).filter { !it.isHidden }
             if (msgs.size == 1 && msgs.first().role == "assistant" && resolved.isNotEmpty()) {
                 db.conversationDao().updateMessageContent(msgs.first().id, resolved)
             }
@@ -1443,6 +1643,86 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     fun updateFileDeleteConfirmation(requireDeleteConfirm: Boolean) {
         viewModelScope.launch {
             app.preferencesRepository.setRequireFileDeleteConfirmation(requireDeleteConfirm)
+        }
+    }
+
+    companion object {
+        /**
+         * Builds the effective prompt sent to the offline LLM, preserving both:
+         * - Lorebook entries triggered by recent visible or hidden character messages
+         * - Hidden past character conversation memory (hidden from UI, fed to AI context)
+         */
+        fun buildModelPromptWithHistory(
+            userText: String,
+            characterDraft: RoleplayCharacterDraft?,
+            userName: String,
+            priorMessages: List<ChatMessageEntity>,
+            hiddenCharacterMessages: List<ChatMessageEntity>,
+            needsHistoryReplay: Boolean
+        ): String {
+            return buildString {
+                if (characterDraft != null) {
+                    val recentTexts = (hiddenCharacterMessages.takeLast(4) + priorMessages.takeLast(6))
+                        .map { it.content } + userText
+                    val matchedLore = RoleplayPromptEngine.matchLorebookEntries(
+                        lorebook = characterDraft.lorebook,
+                        recentMessagesAndPrompt = recentTexts
+                    )
+                    if (matchedLore.isNotEmpty()) {
+                        append("[World Context:\n")
+                        matchedLore.take(3).forEach { lore ->
+                            append("- ")
+                                .append(lore.key.trim())
+                                .append(": ")
+                                .append(
+                                    RoleplayPromptEngine.replaceMacros(
+                                        lore.value.trim(),
+                                        characterDraft.effectiveCharName,
+                                        userName
+                                    ).take(220)
+                                )
+                                .append("\n")
+                        }
+                        append("]\n\n")
+                    }
+                }
+
+                // Feed hidden past conversations with this character when starting a fresh session
+                // or replaying context after model/session reload.
+                val shouldInjectCrossThreadHidden = hiddenCharacterMessages.isNotEmpty() &&
+                    (needsHistoryReplay || priorMessages.none { it.role == "user" })
+                if (shouldInjectCrossThreadHidden) {
+                    append("[Past Character Memory (hidden from UI):\n")
+                    hiddenCharacterMessages.takeLast(8).forEach { m ->
+                        val speaker = if (m.role == "user") userName else (characterDraft?.effectiveCharName ?: "Assistant")
+                        append(speaker).append(": ").append(m.content.take(280)).append("\n")
+                    }
+                    append("]\n\n")
+                }
+
+                // Replay prior messages in the active conversation (including UI-hidden ones) when session was reset/reloaded.
+                if (needsHistoryReplay && priorMessages.any { it.role == "user" || it.isHidden }) {
+                    append("[Recent Conversation:\n")
+                    priorMessages.takeLast(8).forEach { m ->
+                        val speaker = if (m.role == "user") userName else (characterDraft?.effectiveCharName ?: "Assistant")
+                        append(speaker).append(": ").append(m.content.take(300)).append("\n")
+                    }
+                    append("]\n\n")
+                }
+
+                if (characterDraft != null && characterDraft.postHistoryInstructions.isNotBlank()) {
+                    append("[Instruction: ")
+                    append(
+                        RoleplayPromptEngine.replaceMacros(
+                            characterDraft.postHistoryInstructions,
+                            characterDraft.effectiveCharName,
+                            userName
+                        ).take(280)
+                    )
+                    append("]\n\n")
+                }
+                append(userText)
+            }
         }
     }
 }

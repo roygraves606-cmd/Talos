@@ -747,6 +747,32 @@ class ModelDownloadManager(
         database.downloadedModelDao().deleteByRepoId(entity.repoId)
     }
 
+    suspend fun deleteDownloadHistoryEntry(history: DownloadHistoryEntity) = withContext(Dispatchers.IO) {
+        val isActive = history.status == ModelDownloadWorker.STATUS_QUEUED ||
+            history.status == ModelDownloadWorker.STATUS_DOWNLOADING ||
+            history.status == ModelDownloadWorker.STATUS_VERIFYING
+        if (isActive) {
+            history.workRequestId?.let { uuidStr ->
+                runCatching { WorkManager.getInstance(context).cancelWorkById(UUID.fromString(uuidStr)) }
+            }
+        }
+        if (history.status != ModelDownloadWorker.STATUS_COMPLETED) {
+            File("${history.localPath}.part").delete()
+        }
+        database.downloadHistoryDao().deleteById(history.id)
+    }
+
+    suspend fun clearDownloadHistory(): Int = withContext(Dispatchers.IO) {
+        val inactive = database.downloadHistoryDao().getInactiveOnce()
+        inactive.forEach { entry ->
+            if (entry.status != ModelDownloadWorker.STATUS_COMPLETED) {
+                File("${entry.localPath}.part").delete()
+            }
+        }
+        database.downloadHistoryDao().deleteInactive()
+        inactive.size
+    }
+
     private data class ApiPageOutcome(
         val dtos: List<HfModelSummaryDto>,
         val nextUrl: String?,

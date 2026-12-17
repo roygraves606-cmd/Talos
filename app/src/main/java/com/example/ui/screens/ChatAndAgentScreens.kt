@@ -36,8 +36,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
@@ -45,13 +47,19 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -112,10 +120,19 @@ fun AiChatScreen(
     inferenceState: InferenceRuntimeState,
     activeCharacter: RoleplayCharacterDraft? = null,
     activeConversation: ConversationEntity? = null,
+    activeHiddenCount: Int = 0,
+    totalHiddenMessageCount: Int = 0,
+    totalHiddenThreadCount: Int = 0,
     onCycleAlternateFirstMessage: (Int) -> Unit = {},
     onUpdateUserPersonaName: (String) -> Unit = {},
     onNewConversation: () -> Unit,
     onSelectConversation: (ConversationEntity) -> Unit,
+    onHideChatMessages: () -> Unit = {},
+    onHideConversationThread: () -> Unit = {},
+    onClearCurrentChat: (deleteHidden: Boolean) -> Unit = {},
+    onClearAllHistory: (deleteHidden: Boolean) -> Unit = {},
+    onDeleteAllHiddenHistory: () -> Unit = {},
+    onDeleteConversation: (ConversationEntity) -> Unit = {},
     onLoadModel: (DownloadedModelEntity, InferenceBackendCapability?) -> Unit,
     onUpdateSettings: (String, Double, Double, Int, Int) -> Unit,
     onSendMessage: (String) -> Unit,
@@ -127,6 +144,7 @@ fun AiChatScreen(
     var input by remember { mutableStateOf("") }
     var showSamplerDialog by remember { mutableStateOf(false) }
     var showModelSwitcher by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
     var altGreetingIdx by remember(chatState.activeConversationId) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
 
@@ -197,6 +215,12 @@ fun AiChatScreen(
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { showHistoryDialog = true },
+                    modifier = Modifier.testTag("chat_history_menu_btn")
+                ) {
+                    Icon(Icons.Default.History, contentDescription = "History & Clear")
+                }
                 IconButton(onClick = { showSamplerDialog = true }) {
                     Icon(Icons.Default.Tune, contentDescription = "Inference Settings")
                 }
@@ -954,6 +978,263 @@ fun AiChatScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showModelSwitcher = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showHistoryDialog) {
+        var alsoDeleteHidden by remember(showHistoryDialog) { mutableStateOf(false) }
+        var confirmClearAll by remember(showHistoryDialog) { mutableStateOf(false) }
+        val hasHiddenMemory = activeHiddenCount > 0 || totalHiddenMessageCount > 0 || totalHiddenThreadCount > 0
+
+        AlertDialog(
+            onDismissRequest = { showHistoryDialog = false },
+            title = { Text("Chat History & Memory") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Hide History",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Hides past messages from the screen while keeping them saved in AI memory for character continuity.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onHideChatMessages()
+                                showHistoryDialog = false
+                            },
+                            enabled = messages.isNotEmpty(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("btn_hide_chat_messages")
+                        ) {
+                            Icon(
+                                Icons.Default.VisibilityOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Hide Messages", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onHideConversationThread()
+                                showHistoryDialog = false
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("btn_hide_chat_thread")
+                        ) {
+                            Icon(
+                                Icons.Default.VisibilityOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Hide Thread", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+
+                    Text(
+                        text = "Clear History",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (hasHiddenMemory) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Hidden memory active: $totalHiddenMessageCount hidden message(s), $totalHiddenThreadCount hidden thread(s)" +
+                                    if (activeHiddenCount > 0) " ($activeHiddenCount in this chat)" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { alsoDeleteHidden = !alsoDeleteHidden }
+                            .padding(vertical = 4.dp)
+                            .testTag("checkbox_delete_hidden_history")
+                    ) {
+                        Checkbox(
+                            checked = alsoDeleteHidden,
+                            onCheckedChange = { alsoDeleteHidden = it }
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Also delete hidden history",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            onClearCurrentChat(alsoDeleteHidden)
+                            showHistoryDialog = false
+                        },
+                        enabled = messages.isNotEmpty() || (alsoDeleteHidden && activeHiddenCount > 0),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("btn_clear_current_chat")
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Clear Current Chat")
+                    }
+
+                    if (!confirmClearAll) {
+                        Button(
+                            onClick = { confirmClearAll = true },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("btn_clear_all_chats")
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteSweep,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Clear All Chats & Threads")
+                        }
+                    } else {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (alsoDeleteHidden) {
+                                        "Permanently delete ALL visible and hidden chats & threads?"
+                                    } else {
+                                        "Delete all visible chats & threads? (Hidden memory will be kept)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    TextButton(
+                                        onClick = { confirmClearAll = false },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onClearAllHistory(alsoDeleteHidden)
+                                            confirmClearAll = false
+                                            showHistoryDialog = false
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("btn_confirm_clear_all_chats")
+                                    ) {
+                                        Text("Confirm Clear")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (hasHiddenMemory) {
+                        OutlinedButton(
+                            onClick = {
+                                onDeleteAllHiddenHistory()
+                                showHistoryDialog = false
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("btn_delete_hidden_history")
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Delete Hidden History Only",
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    if (conversations.size > 1 && activeConversation != null) {
+                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                        TextButton(
+                            onClick = {
+                                onDeleteConversation(activeConversation)
+                                showHistoryDialog = false
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("btn_delete_active_thread")
+                        ) {
+                            Text(
+                                "Delete Current Thread (${activeConversation.title})",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistoryDialog = false }) { Text("Close") }
             }
         )
     }

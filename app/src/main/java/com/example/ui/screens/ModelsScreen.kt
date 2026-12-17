@@ -121,6 +121,8 @@ fun ModelsScreen(
     onPauseDownload: (DownloadHistoryEntity) -> Unit,
     onResumeDownload: (DownloadHistoryEntity) -> Unit,
     onCancelDownload: (DownloadHistoryEntity) -> Unit,
+    onDeleteDownloadHistory: (DownloadHistoryEntity) -> Unit = {},
+    onClearDownloadHistory: () -> Unit = {},
     onLoadModel: (DownloadedModelEntity, InferenceBackendCapability?) -> Unit,
     onUnloadModel: () -> Unit,
     onDeleteModel: (DownloadedModelEntity) -> Unit,
@@ -403,7 +405,28 @@ fun ModelsScreen(
 
         // Active / Recent Downloads
         if (downloadHistory.isNotEmpty()) {
-            item { SectionHeader("Downloads") }
+            val hasClearableDownloadHistory = downloadHistory.any {
+                it.status != ModelDownloadWorker.STATUS_DOWNLOADING &&
+                    it.status != ModelDownloadWorker.STATUS_QUEUED &&
+                    it.status != ModelDownloadWorker.STATUS_VERIFYING
+            }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionHeader("Downloads")
+                    if (hasClearableDownloadHistory) {
+                        TextButton(
+                            onClick = onClearDownloadHistory,
+                            modifier = Modifier.testTag("clear_download_history_btn")
+                        ) {
+                            Text("Clear History")
+                        }
+                    }
+                }
+            }
             items(downloadHistory.distinctBy { it.id }.take(6), key = { "hist_${it.id}" }) { item ->
                 val pct = if (item.totalBytes > 0L) (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
                 Surface(
@@ -476,6 +499,16 @@ fun ModelsScreen(
                                     IconButton(onClick = { onCancelDownload(item) }) {
                                         Icon(Icons.Default.Cancel, contentDescription = "Cancel Download")
                                     }
+                                }
+                                IconButton(
+                                    onClick = { onDeleteDownloadHistory(item) },
+                                    modifier = Modifier.testTag("delete_download_history_${item.id}")
+                                ) {
+                                    Icon(
+                                        Icons.Default.DeleteOutline,
+                                        contentDescription = "Delete Download History",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         }
