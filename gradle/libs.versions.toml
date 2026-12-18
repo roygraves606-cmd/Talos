@@ -46,6 +46,7 @@ workRuntime = "2.10.1"
 kotlinxSerializationJson = "1.8.1"
 pdfboxAndroid = "2.0.27.0"
 browser = "1.8.0"
+onnxruntimeAndroid = "1.32.0"
 
 
 [libraries]
@@ -106,6 +107,7 @@ androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx"
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfboxAndroid" }
 androidx-browser = { group = "androidx.browser", name = "browser", version.ref = "browser" }
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntimeAndroid" }
 
 
 [plugins]

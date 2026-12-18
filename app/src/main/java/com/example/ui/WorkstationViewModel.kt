@@ -1063,6 +1063,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                             )
                         )
                     }
+                    _chatUi.update { it.copy(streamingReply = "") }
                     runCatching {
                         Log.i(
                             "LocalMindChat",

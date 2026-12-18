@@ -5,9 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -49,7 +46,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
@@ -109,8 +109,10 @@ import com.example.inference.ThinkTagParser
 import com.example.ui.ChatUiState
 import com.example.ui.components.RoleplayTextFormatter
 import com.example.ui.components.SectionHeader
-import com.example.ui.components.StatusDotPill
 import com.example.ui.theme.LocalRoleplayActionColor
+import com.example.speech.ui.ChatTtsButtonAction
+import com.example.speech.ui.ChatTtsPlaybackState
+import com.example.speech.ui.resolveChatTtsButtonAction
 import com.example.ui.theme.LocalRoleplayDarkTheme
 import com.example.ui.theme.RoleplayActionColorPreset
 import java.io.File
@@ -147,7 +149,13 @@ fun AiChatScreen(
     roleplayActionColorPreset: RoleplayActionColorPreset = RoleplayActionColorPreset.AMBER,
     onSelectRoleplayActionColor: (RoleplayActionColorPreset) -> Unit = {},
     speedMode: InferenceSpeedMode = InferenceSpeedMode.FAST,
-    onSelectSpeedMode: (InferenceSpeedMode) -> Unit = {}
+    onSelectSpeedMode: (InferenceSpeedMode) -> Unit = {},
+    chatTtsState: ChatTtsPlaybackState = ChatTtsPlaybackState(),
+    onSpeakMessage: ((messageId: Long, text: String) -> Unit)? = null,
+    onTogglePauseResumeSpeech: () -> Unit = {},
+    onStopSpeech: () -> Unit = {},
+    onAutoSpeakReplyCompleted: (messageId: Long, text: String) -> Unit = { _, _ -> },
+    onTtsConversationChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val actionColor = LocalRoleplayActionColor.current
@@ -159,11 +167,51 @@ fun AiChatScreen(
     var altGreetingIdx by remember(chatState.activeConversationId) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, chatState.streamingReply.length, inferenceState.isGenerating, chatState.activeConversationId) {
-        val showStreamingItem = inferenceState.isGenerating || chatState.streamingReply.isNotEmpty()
-        val total = messages.size + if (showStreamingItem) 1 else 0
+    val lastSavedReplyAfterLastUser = remember(messages) {
+        val lastUserIndex = messages.indexOfLast { it.role == "user" }
+        if (lastUserIndex >= 0) {
+            messages.subList(lastUserIndex + 1, messages.size)
+                .lastOrNull { it.role == "assistant" }
+                ?.content
+                ?.trim()
+        } else {
+            null
+        }
+    }
+    val trimmedStreamingReply = chatState.streamingReply.trim()
+    val replyForCurrentTurnSaved = lastSavedReplyAfterLastUser != null &&
+        (trimmedStreamingReply.isEmpty() ||
+            !inferenceState.isGenerating ||
+            lastSavedReplyAfterLastUser.startsWith(trimmedStreamingReply) ||
+            trimmedStreamingReply.startsWith(lastSavedReplyAfterLastUser))
+    val showStreamingBubble = !replyForCurrentTurnSaved &&
+        (inferenceState.isGenerating || trimmedStreamingReply.isNotEmpty())
+
+    LaunchedEffect(messages.size, showStreamingBubble, chatState.activeConversationId) {
+        val total = messages.size + if (showStreamingBubble) 1 else 0
         if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+            listState.animateScrollToItem((total - 1).coerceAtLeast(0))
+        }
+    }
+
+    LaunchedEffect(chatState.streamingReply.length) {
+        val count = listState.layoutInfo.totalItemsCount
+        if (showStreamingBubble && chatState.streamingReply.isNotEmpty() && count > 0) {
+            listState.scrollToItem(messages.size.coerceIn(0, count - 1))
+        }
+    }
+
+    LaunchedEffect(chatState.activeConversationId) {
+        onTtsConversationChanged()
+    }
+
+    val lastSavedAssistantMsg = remember(messages) {
+        messages.lastOrNull { it.role == "assistant" }
+    }
+    LaunchedEffect(lastSavedAssistantMsg?.id, inferenceState.isGenerating, chatTtsState.autoSpeakEnabled) {
+        val latest = lastSavedAssistantMsg
+        if (chatTtsState.autoSpeakEnabled && !inferenceState.isGenerating && latest != null && latest.content.isNotBlank()) {
+            onAutoSpeakReplyCompleted(latest.id, latest.content)
         }
     }
 
@@ -198,24 +246,44 @@ fun AiChatScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val modelActive = inferenceState.isReady || inferenceState.isLoading
+            val modelLabel = when {
+                inferenceState.isLoading -> "Loading ${inferenceState.activeModel?.displayName ?: "Model"}…"
+                else -> inferenceState.activeModel?.displayName ?: "No Model Loaded"
+            }
             Surface(
                 onClick = { showModelSwitcher = true },
-                color = MaterialTheme.colorScheme.surfaceContainer,
+                color = if (modelActive) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.weight(1f, fill = false)
+                border = BorderStroke(
+                    1.dp,
+                    if (modelActive) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f) else MaterialTheme.colorScheme.outline
+                ),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .testTag("chat_model_selector_pill")
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                 ) {
-                    StatusDotPill(
-                        label = when {
-                            inferenceState.isLoading -> "Loading ${inferenceState.activeModel?.displayName ?: "Model"}…"
-                            else -> inferenceState.activeModel?.displayName ?: "No Model Loaded"
-                        },
-                        active = inferenceState.isReady || inferenceState.isLoading
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (modelActive) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            )
+                    )
+                    Text(
+                        text = modelLabel,
+                        color = if (modelActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     Icon(
                         Icons.Default.SwapHoriz,
@@ -225,6 +293,7 @@ fun AiChatScreen(
                     )
                 }
             }
+            Spacer(Modifier.width(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
                     onClick = { showHistoryDialog = true },
@@ -445,7 +514,7 @@ fun AiChatScreen(
 
         // Chat Transcript or Minimal Empty State with smooth fade transition
         AnimatedContent(
-            targetState = messages.isEmpty() && chatState.streamingReply.isEmpty() && !inferenceState.isGenerating,
+            targetState = messages.isEmpty() && !showStreamingBubble,
             transitionSpec = {
                 fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(160))
             },
@@ -521,17 +590,11 @@ fun AiChatScreen(
                     contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    items(messages, key = { it.id }) { msg ->
+                    items(messages, key = { it.id }, contentType = { it.role }) { msg ->
                         val isUser = msg.role == "user"
                         if (isUser) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .animateItem(
-                                        fadeInSpec = tween(200),
-                                        fadeOutSpec = tween(150),
-                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
-                                    ),
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End
                             ) {
                                 Surface(
@@ -573,12 +636,7 @@ fun AiChatScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 4.dp)
-                                    .animateItem(
-                                        fadeInSpec = tween(220),
-                                        fadeOutSpec = tween(150),
-                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
-                                    ),
+                                    .padding(horizontal = 4.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Row(
@@ -588,7 +646,8 @@ fun AiChatScreen(
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
                                     ) {
                                         if (activeCharacter != null) {
                                             CharacterAvatarThumb(
@@ -603,21 +662,70 @@ fun AiChatScreen(
                                                 ?: "LocalMind",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    IconButton(
-                                        onClick = {
-                                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            cb?.setPrimaryClip(ClipData.newPlainText("Assistant Reply", msg.content))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (onSpeakMessage != null) {
+                                            val ttsAction = resolveChatTtsButtonAction(chatTtsState, msg.id)
+                                            IconButton(
+                                                onClick = {
+                                                    when (ttsAction) {
+                                                        ChatTtsButtonAction.PAUSE,
+                                                        ChatTtsButtonAction.RESUME -> onTogglePauseResumeSpeech()
+                                                        ChatTtsButtonAction.SPEAK_MESSAGE -> onSpeakMessage(msg.id, msg.content)
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("tts_msg_play_pause_${msg.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = when (ttsAction) {
+                                                        ChatTtsButtonAction.PAUSE -> Icons.Default.Pause
+                                                        ChatTtsButtonAction.RESUME -> Icons.Default.PlayArrow
+                                                        ChatTtsButtonAction.SPEAK_MESSAGE -> Icons.AutoMirrored.Filled.VolumeUp
+                                                    },
+                                                    contentDescription = when (ttsAction) {
+                                                        ChatTtsButtonAction.PAUSE -> "Pause speech"
+                                                        ChatTtsButtonAction.RESUME -> "Resume speech"
+                                                        ChatTtsButtonAction.SPEAK_MESSAGE -> "Read response aloud"
+                                                    },
+                                                    tint = if (chatTtsState.isMessageActive(msg.id)) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                            if (chatTtsState.isMessageActive(msg.id)) {
+                                                IconButton(
+                                                    onClick = onStopSpeech,
+                                                    modifier = Modifier.testTag("tts_msg_stop_${msg.id}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Stop,
+                                                        contentDescription = "Stop speech",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
                                         }
-                                    ) {
-                                        Icon(
-                                            Icons.Default.ContentCopy,
-                                            contentDescription = "Copy response",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(16.dp)
-                                        )
+                                        IconButton(
+                                            onClick = {
+                                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                cb?.setPrimaryClip(ClipData.newPlainText("Assistant Reply", msg.content))
+                                            }
+                                        ) {
+                                            Icon(
+                                                Icons.Default.ContentCopy,
+                                                contentDescription = "Copy response",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 }
                                 val parsedMsg = remember(msg.id, msg.content) {
@@ -736,8 +844,8 @@ fun AiChatScreen(
                         }
                     }
 
-                    if (inferenceState.isGenerating || chatState.streamingReply.isNotEmpty()) {
-                        item(key = "streaming_reply_item") {
+                    if (showStreamingBubble) {
+                        item(key = "streaming_reply_item", contentType = "streaming") {
                             val parsedStream = ThinkTagParser.parse(chatState.streamingReply)
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -745,8 +853,6 @@ fun AiChatScreen(
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .animateItem(fadeInSpec = tween(200), fadeOutSpec = tween(150))
-                                    .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow))
                                     .testTag("chat_streaming_bubble")
                             ) {
                                 Column(
@@ -757,13 +863,16 @@ fun AiChatScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(14.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
+                                        if (inferenceState.isGenerating) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
                                         Text(
                                             text = when {
+                                                !inferenceState.isGenerating -> "Saving reply…"
                                                 chatState.streamingReply.isEmpty() -> "Preparing prompt & generating…"
                                                 parsedStream.isThinkingInProgress -> "Thinking locally…"
                                                 else -> "Generating locally…"

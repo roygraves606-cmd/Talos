@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -972,4 +973,87 @@ class InferenceAndAuditFixTest {
         composeRule.waitForIdle()
         assertEquals(InferenceSpeedMode.MAX_SPEED, settingsSpeed)
     }
+
+    @Test
+    fun `chat screen hides streaming bubble when finished reply matches saved message and keeps swap icon visible for long model names`() {
+        val longModel = DownloadedModelEntity(
+            repoId = "org/gemma-4-e2b-uncensored-litertlm",
+            displayName = "gemma-4-e2b-uncensored.litertlm",
+            architecture = "gemma",
+            parameterBillions = 2.0,
+            quantization = "INT4",
+            fileName = "gemma-4-e2b-uncensored.litertlm",
+            localPath = "/tmp/gemma-4-e2b-uncensored.litertlm",
+            fileSizeBytes = 1_500_000_000L,
+            sha256Expected = null,
+            sha256Verified = true,
+            license = "gemma",
+            contextLength = 2048,
+            supportsGpu = true,
+            downloadedAtMs = 1L
+        )
+        val conv = ConversationEntity(
+            id = 42L,
+            title = "Summary",
+            modelRepoId = longModel.repoId,
+            systemPrompt = "Helpful assistant",
+            createdAtMs = 1L,
+            updatedAtMs = 1L
+        )
+        val finalReplyText = "Please provide the text you would like me to summarize."
+        val savedMsg = ChatMessageEntity(
+            id = 100L,
+            conversationId = 42L,
+            role = "assistant",
+            content = finalReplyText,
+            tokenCount = 10,
+            inferenceMs = 13915L,
+            createdAtMs = 2L
+        )
+
+        composeRule.setContent {
+            LocalMindTheme {
+                AiChatScreen(
+                    chatState = ChatUiState(
+                        activeConversationId = 42L,
+                        streamingReply = finalReplyText
+                    ),
+                    conversations = listOf(conv),
+                    messages = listOf(savedMsg),
+                    downloadedModels = listOf(longModel),
+                    inferenceState = InferenceRuntimeState(
+                        activeModel = longModel,
+                        isReady = true,
+                        isGenerating = false
+                    ),
+                    onNewConversation = {},
+                    onSelectConversation = {},
+                    onLoadModel = { _, _ -> },
+                    onUpdateSettings = { _, _, _, _, _ -> },
+                    onSendMessage = {},
+                    onStopGeneration = {},
+                    onDismissError = {},
+                    onGoToModels = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+
+        // Saved message is displayed, streaming bubble MUST NOT overlap even if streamingReply hasn't cleared yet
+        composeRule.onNodeWithText(finalReplyText).assertExists()
+        assertEquals(0, composeRule.onAllNodesWithTag("chat_streaming_bubble").fetchSemanticsNodes().size)
+
+        // Long model selector pill keeps the Switch Local Model icon rendered inside pill bounds (not clipped)
+        val pillBounds = composeRule.onNodeWithTag("chat_model_selector_pill").fetchSemanticsNode().boundsInRoot
+        val swapNode = composeRule.onNodeWithContentDescription("Switch Local Model", useUnmergedTree = true)
+        swapNode.assertExists()
+        val swapBounds = swapNode.fetchSemanticsNode().boundsInRoot
+        assertTrue("Expected swap icon width > 0, got $swapBounds", swapBounds.width > 0f)
+        assertTrue(
+            "Expected swap icon right (${swapBounds.right}) inside pill right (${pillBounds.right})",
+            swapBounds.right <= pillBounds.right + 1f
+        )
+    }
 }
+

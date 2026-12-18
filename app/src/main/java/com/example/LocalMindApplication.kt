@@ -19,6 +19,16 @@ import com.example.huggingface.HuggingFaceCompatibilityFilter
 import com.example.huggingface.ModelDownloadManager
 import com.example.inference.LiteRtLmInferenceEngine
 import com.example.security.KeystoreCryptoManager
+import com.example.speech.audio.AudioPlayer
+import com.example.speech.core.TTSManager
+import com.example.speech.core.VoiceConversationTtsController
+import com.example.speech.models.HuggingFaceTtsRepository
+import com.example.speech.models.TTSModelDownloader
+import com.example.speech.models.TTSModelManager
+import com.example.speech.models.TtsModelsDatabase
+import com.example.speech.providers.AndroidTextToSpeechProvider
+import com.example.speech.settings.SpeechPreferencesRepository
+import com.example.speech.voices.VoiceManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +78,26 @@ class LocalMindApplication : Application() {
         private set
     lateinit var pngCardImporter: PngCharacterCardImporter
         private set
+    lateinit var ttsAudioPlayer: AudioPlayer
+        private set
+    lateinit var ttsManager: TTSManager
+        private set
+    lateinit var androidTtsProvider: AndroidTextToSpeechProvider
+        private set
+    lateinit var ttsModelsDatabase: TtsModelsDatabase
+        private set
+    lateinit var ttsHfRepository: HuggingFaceTtsRepository
+        private set
+    lateinit var ttsModelDownloader: TTSModelDownloader
+        private set
+    lateinit var ttsModelManager: TTSModelManager
+        private set
+    lateinit var voiceManager: VoiceManager
+        private set
+    lateinit var voiceConversationController: VoiceConversationTtsController
+        private set
+    lateinit var speechPreferencesRepository: SpeechPreferencesRepository
+        private set
 
     @Volatile
     private var latestOfflineMode = false
@@ -113,6 +143,19 @@ class LocalMindApplication : Application() {
         characterGeneratorService = CharacterGeneratorService(inferenceEngine)
         pngCardImporter = PngCharacterCardImporter(this, database.characterDao())
 
+        ttsAudioPlayer = AudioPlayer(this)
+        ttsManager = TTSManager(hardwareDetector, ttsAudioPlayer)
+        androidTtsProvider = AndroidTextToSpeechProvider(this)
+        ttsModelsDatabase = TtsModelsDatabase.getInstance(this)
+        ttsHfRepository = HuggingFaceTtsRepository(hfApiClient) {
+            runCatching { cryptoManager.getSecret(KeystoreCryptoManager.KEY_HF_TOKEN) }.getOrNull()
+        }
+        ttsModelDownloader = TTSModelDownloader(this, ttsModelsDatabase)
+        ttsModelManager = TTSModelManager(ttsModelsDatabase, ttsModelDownloader)
+        voiceManager = VoiceManager(ttsManager, androidTtsProvider)
+        voiceConversationController = VoiceConversationTtsController(ttsManager)
+        speechPreferencesRepository = SpeechPreferencesRepository(this)
+
         appScope.launch {
             try {
                 preferencesRepository.preferencesFlow.collect { prefs ->
@@ -149,6 +192,7 @@ class LocalMindApplication : Application() {
     }
 
     override fun onTerminate() {
+        ttsManager.release()
         inferenceEngine.shutdown()
         super.onTerminate()
     }
