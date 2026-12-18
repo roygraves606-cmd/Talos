@@ -7,6 +7,10 @@ import com.example.character.LorebookImporter
 import com.example.character.RoleplayCharacterDraft
 import com.example.character.RoleplayPromptEngine
 import com.example.character.toDraft
+import com.example.ui.components.RoleplayTextFormatter
+import com.example.ui.theme.ActionAmberDark
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -128,5 +132,55 @@ class CharacterEngineTest {
         assertEquals(1, restored.exampleDialogues.size)
         assertEquals(1, restored.alternateFirstMessages.size)
         assertEquals(1, restored.lorebook.size)
+    }
+
+    @Test
+    fun `effective character system prompt caps oversized cards within mobile budget`() {
+        val hugeDraft = RoleplayCharacterDraft(
+            displayName = "Lyra",
+            realName = "Lyra Vance",
+            description = "Very detailed backstory ".repeat(200),
+            personality = "Rich personality traits ".repeat(200),
+            scenario = "Intricate scene details ".repeat(200),
+            exampleDialogues = (1..10).map { ExampleDialogueTurn("Hi $it", "*waves $it* Hello.") },
+            postHistoryInstructions = "Stay in character forever. ".repeat(50),
+            systemPrompt = "Always respond authentically as {{char}}. ".repeat(80),
+            lorebook = (1..8).map { LorebookEntry("gate", "Gate lore $it " + "detail ".repeat(60)) }
+        )
+        val compiled = RoleplayPromptEngine.buildEffectiveSystemPrompt(
+            character = hugeDraft,
+            userName = "Alex",
+            recentMessagesAndPrompt = listOf("Tell me about the gate."),
+            maxTotalChars = 2800
+        )
+        assertTrue(compiled.length <= 2800)
+        assertTrue(compiled.contains("Lyra Vance"))
+    }
+
+    @Test
+    fun `roleplay text formatter highlights single, double, and streaming actions cleanly`() {
+        val mixed = "**leans forward** and *smiles warmly* \"Hello!\" Next 2 * 3 = 6"
+        val formatted = RoleplayTextFormatter.format(mixed, ActionAmberDark, allowUnclosedStreamingSpan = false)
+        assertEquals(mixed, formatted.text)
+        val doubleSpan = formatted.spanStyles.firstOrNull { it.start == 0 && it.end == 17 }
+        assertTrue(doubleSpan != null)
+        assertEquals(ActionAmberDark, doubleSpan!!.item.color)
+        assertEquals(FontStyle.Italic, doubleSpan.item.fontStyle)
+        assertEquals(FontWeight.SemiBold, doubleSpan.item.fontWeight)
+
+        val singleStart = mixed.indexOf("*smiles warmly*")
+        val singleSpan = formatted.spanStyles.firstOrNull { it.start == singleStart && it.end == singleStart + 15 }
+        assertTrue(singleSpan != null)
+        assertEquals(ActionAmberDark, singleSpan!!.item.color)
+        assertEquals(FontStyle.Italic, singleSpan.item.fontStyle)
+
+        // Spaced arithmetic `2 * 3` must NOT be styled
+        val mathIdx = mixed.indexOf("* 3")
+        assertFalse(formatted.spanStyles.any { it.start == mathIdx })
+
+        // Unclosed live streaming `*glances` is highlighted when streaming=true
+        val streaming = "Hello *glances nervously"
+        val streamedFmt = RoleplayTextFormatter.format(streaming, ActionAmberDark, allowUnclosedStreamingSpan = true)
+        assertTrue(streamedFmt.spanStyles.any { it.start == 6 && it.end == streaming.length && it.item.color == ActionAmberDark })
     }
 }

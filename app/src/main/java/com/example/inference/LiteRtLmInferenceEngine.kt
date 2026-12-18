@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -68,7 +69,8 @@ data class InferenceSamplerSettings(
     val temperature: Double = ThermalThrottlePolicy.DEFAULT_SAMPLING_TEMPERATURE,
     val topP: Double = 0.95,
     val topK: Int = 40,
-    val contextLength: Int = LlamaCppRunner.DEFAULT_MOBILE_CTX
+    val contextLength: Int = LlamaCppRunner.DEFAULT_MOBILE_CTX,
+    val speedMode: InferenceSpeedMode = InferenceSpeedMode.BALANCED
 ) {
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
@@ -131,6 +133,17 @@ class LiteRtLmInferenceEngine(
 
     init {
         context.registerComponentCallbacks(this)
+    }
+
+    private fun logInfo(message: String) {
+        runCatching { android.util.Log.i(LOG_TAG, message) }
+    }
+
+    private fun logError(message: String, t: Throwable? = null) {
+        runCatching {
+            if (t != null) android.util.Log.e(LOG_TAG, message, t)
+            else android.util.Log.e(LOG_TAG, message)
+        }
     }
 
     fun clearError() {
@@ -197,7 +210,7 @@ class LiteRtLmInferenceEngine(
 
                 // Check thermal guardrails & free RAM before loading
                 val snapshot = hardwareDetector.collectSnapshot()
-                val thermal = ThermalThrottlePolicy.evaluate(snapshot)
+                val thermal = ThermalThrottlePolicy.evaluate(snapshot, settings.speedMode)
                 if (thermal.shouldBlockInference) {
                     val err = thermal.warningMessage ?: "Device is overheating; model load paused."
                     _state.update {
@@ -215,7 +228,8 @@ class LiteRtLmInferenceEngine(
                 }
 
                 val runtimeFormat = detectedFormat.toRuntimeFormatSupport()
-                val effectiveCtx = settings.contextLength.coerceIn(512, 4096)
+                val effectiveCtx = (thermal.recommendedMaxContext?.let { minOf(settings.contextLength, it) }
+                    ?: settings.contextLength).coerceIn(512, 4096)
                 val spec = ModelSpecForCompatibility(
                     modelId = model.repoId,
                     displayName = model.displayName,
@@ -344,7 +358,10 @@ class LiteRtLmInferenceEngine(
                 val gpuSupported = !blockGpuForThisLoad &&
                     model.supportsGpu &&
                     snapshot.supportedBackends.contains(InferenceBackendCapability.GPU)
-                val wantsGpu = preferredBackend == InferenceBackendCapability.GPU && gpuSupported
+                val autoPreferGpu = preferredBackend == null &&
+                    settings.speedMode != InferenceSpeedMode.BALANCED &&
+                    gpuSupported
+                val wantsGpu = (preferredBackend == InferenceBackendCapability.GPU || autoPreferGpu) && gpuSupported
 
                 _state.update {
                     it.copy(
@@ -512,60 +529,80 @@ class LiteRtLmInferenceEngine(
     fun generateStreaming(
         prompt: String,
         settings: InferenceSamplerSettings = currentSettings,
-        generationTimeoutMs: Long = DEFAULT_GENERATION_TIMEOUT_MS
+        generationTimeoutMs: Long = DEFAULT_GENERATION_TIMEOUT_MS,
+        firstTokenTimeoutMs: Long = DEFAULT_FIRST_TOKEN_TIMEOUT_MS
     ): Flow<String> = channelFlow {
         cancelRequested.set(false)
         val genStartMs = System.currentTimeMillis()
         val firstTokenMs = AtomicLong(0L)
         val emittedChunks = AtomicInteger(0)
-
-        val isLlama = withContext(engineDispatcher) {
-            mutex.withLock {
-                if (!_state.value.isReady || (!useLlamaCppRuntime && engine == null)) {
-                    throw IllegalStateException("No local model is loaded. Load a .litertlm or .gguf model first.")
-                }
-                if (_state.value.isGenerating) {
-                    throw IllegalStateException("Generation is already in progress.")
-                }
-                val snap = hardwareDetector.collectSnapshot()
-                val thermal = ThermalThrottlePolicy.evaluate(snap)
-                if (thermal.shouldBlockInference) {
-                    val msg = thermal.warningMessage ?: "Device is overheating; generation paused."
-                    _state.update { it.copy(thermalWarning = msg, lastError = msg) }
-                    throw IllegalStateException(msg)
-                }
-                if (hardwareDetector.isMemoryCritical()) {
-                    releaseInternalLocked()
-                    val msg = "Critical memory pressure detected before generation; model unloaded safely."
-                    _state.update { it.copy(memoryPressureWarning = msg, lastError = msg) }
-                    throw IllegalStateException(msg)
-                }
-                if (!useLlamaCppRuntime && !useRawSessionMode && (settings != currentSettings || conversation == null)) {
-                    recreateConversationLocked(settings)
-                } else {
-                    currentSettings = settings
-                }
-                _state.update {
-                    it.copy(
-                        isGenerating = true,
-                        lastError = null,
-                        thermalWarning = thermal.warningMessage
-                    )
-                }
-                useLlamaCppRuntime
-            }
-        }
+        val timedOutFirstToken = AtomicBoolean(false)
+        var watchdogJob: kotlinx.coroutines.Job? = null
+        var isLlama = false
 
         fun recordDelta(delta: String) {
             if (delta.isEmpty()) return
-            if (firstTokenMs.get() == 0L) {
-                firstTokenMs.compareAndSet(0L, (System.currentTimeMillis() - genStartMs).coerceAtLeast(1L))
+            if (firstTokenMs.compareAndSet(0L, (System.currentTimeMillis() - genStartMs).coerceAtLeast(1L))) {
+                logInfo("generateStreaming first token | ttftMs=${firstTokenMs.get()} | isLlama=$isLlama")
             }
             emittedChunks.incrementAndGet()
             trySend(delta)
         }
 
         try {
+            isLlama = withContext(engineDispatcher) {
+                mutex.withLock {
+                    if (!_state.value.isReady || (!useLlamaCppRuntime && engine == null)) {
+                        throw IllegalStateException("No local model is loaded. Load a .litertlm or .gguf model first.")
+                    }
+                    if (_state.value.isGenerating) {
+                        throw IllegalStateException("Generation is already in progress. Tap Stop before sending again.")
+                    }
+                    val snap = hardwareDetector.collectSnapshot()
+                    val thermal = ThermalThrottlePolicy.evaluate(snap, settings.speedMode)
+                    if (thermal.shouldBlockInference) {
+                        val msg = thermal.warningMessage ?: "Device is overheating; generation paused."
+                        _state.update { it.copy(thermalWarning = msg, lastError = msg) }
+                        throw IllegalStateException(msg)
+                    }
+                    if (hardwareDetector.isMemoryCritical()) {
+                        releaseInternalLocked()
+                        val msg = "Critical memory pressure detected before generation; model unloaded safely."
+                        _state.update { it.copy(memoryPressureWarning = msg, lastError = msg) }
+                        throw IllegalStateException(msg)
+                    }
+                    if (!useLlamaCppRuntime && !useRawSessionMode && (settings != currentSettings || conversation == null)) {
+                        recreateConversationLocked(settings)
+                    } else {
+                        currentSettings = settings
+                    }
+                    _state.update {
+                        it.copy(
+                            isGenerating = true,
+                            lastError = null,
+                            thermalWarning = thermal.warningMessage
+                        )
+                    }
+                    useLlamaCppRuntime
+                }
+            }
+
+            logInfo(
+                "generateStreaming start | model=${_state.value.activeModel?.displayName} | isLlama=$isLlama | " +
+                    "rawSession=$useRawSessionMode | ctx=${settings.contextLength} | promptChars=${prompt.length} | sysChars=${settings.systemPrompt.length}"
+            )
+
+            watchdogJob = launch(Dispatchers.Default) {
+                delay(firstTokenTimeoutMs)
+                if (firstTokenMs.get() == 0L && !cancelRequested.get()) {
+                    timedOutFirstToken.set(true)
+                    logError(
+                        "First-token stall after ${firstTokenTimeoutMs}ms (isLlama=$isLlama, promptChars=${prompt.length}); stopping stalled generation"
+                    )
+                    stopGeneration()
+                }
+            }
+
             withTimeout(generationTimeoutMs) {
                 if (isLlama) {
                     val snapshot = hardwareDetector.collectSnapshot()
@@ -586,11 +623,48 @@ class LiteRtLmInferenceEngine(
                     )
                 }
             }
+
+            if (emittedChunks.get() == 0) {
+                val waitSec = (firstTokenTimeoutMs / 1000L).coerceAtLeast(1L)
+                val msg = if (timedOutFirstToken.get()) {
+                    "Model stalled before first token (${waitSec}s). Try lowering Context Window to 1024, clearing chat history, or switching models."
+                } else if (!cancelRequested.get()) {
+                    "Model finished without producing any response tokens (promptChars=${prompt.length}). Try resetting the session or switching models."
+                } else {
+                    null
+                }
+                if (msg != null) {
+                    logError("generateStreaming 0 tokens | $msg")
+                    _state.update { it.copy(lastError = msg) }
+                    throw IllegalStateException(msg)
+                }
+            }
+            logInfo(
+                "generateStreaming complete | chunks=${emittedChunks.get()} | ttftMs=${firstTokenMs.get()} | totalMs=${System.currentTimeMillis() - genStartMs}"
+            )
+        } catch (tce: TimeoutCancellationException) {
+            stopGeneration()
+            val friendly = if (timedOutFirstToken.get()) {
+                "Model stalled before first token (${firstTokenTimeoutMs / 1000}s). Try lowering Context Window to 1024 or shortening the prompt."
+            } else {
+                toPlainLanguageInferenceError(tce)
+            }
+            logError("generateStreaming timeout | isLlama=$isLlama | chunks=${emittedChunks.get()} | $friendly", tce)
+            _state.update { it.copy(lastError = friendly) }
+            throw IllegalStateException(friendly, tce)
         } catch (ce: CancellationException) {
             stopGeneration()
+            if (timedOutFirstToken.get()) {
+                val friendly = "Model stalled before first token (${firstTokenTimeoutMs / 1000}s). Try lowering Context Window to 1024, resetting chat, or choosing a smaller model."
+                logError("generateStreaming first-token watchdog aborted | isLlama=$isLlama | $friendly", ce)
+                _state.update { it.copy(lastError = friendly) }
+                throw IllegalStateException(friendly, ce)
+            }
+            logInfo("generateStreaming cancelled | isLlama=$isLlama | chunks=${emittedChunks.get()} | elapsedMs=${System.currentTimeMillis() - genStartMs}")
             throw ce
         } catch (t: Throwable) {
             val friendly = toPlainLanguageInferenceError(t)
+            logError("generateStreaming error | isLlama=$isLlama | chunks=${emittedChunks.get()} | $friendly", t)
             _state.update { it.copy(lastError = friendly) }
             if (hardwareDetector.isMemoryCritical()) {
                 withContext(engineDispatcher) {
@@ -599,6 +673,7 @@ class LiteRtLmInferenceEngine(
             }
             throw IllegalStateException(friendly, t)
         } finally {
+            watchdogJob?.cancel()
             val totalMs = (System.currentTimeMillis() - genStartMs).coerceAtLeast(1L)
             val tokens = emittedChunks.get()
             val tokPerSec = if (tokens > 0 && totalMs > 0L) (tokens * 1000.0) / totalMs.toDouble() else 0.0
@@ -618,8 +693,8 @@ class LiteRtLmInferenceEngine(
 
     /**
      * Streams a turn through LiteRT-LM. If the model's embedded Jinja template throws
-     * "Failed to apply template" / "string and sequence", automatically switches this engine
-     * to raw [Session.generateContentStream] with [ChatPromptFormatter] and retries seamlessly.
+     * "Failed to apply template" / "string and sequence" or yields 0 tokens, automatically
+     * switches this engine to raw [Session.generateContentStream] with [ChatPromptFormatter] and retries seamlessly.
      */
     private suspend fun streamLiteRtWithTemplateFallback(
         prompt: String,
@@ -641,7 +716,7 @@ class LiteRtLmInferenceEngine(
         val emittedAny = AtomicBoolean(false)
         val replyBuilder = StringBuilder()
         try {
-            withContext(engineDispatcher) {
+            withContext(Dispatchers.IO) {
                 activeConv.sendMessageAsync(prompt).collect { chunk ->
                     if (cancelRequested.get()) {
                         runCatching { activeConv.cancelProcess() }
@@ -659,6 +734,15 @@ class LiteRtLmInferenceEngine(
                     }
                 }
             }
+            if (!emittedAny.get() && !cancelRequested.get()) {
+                logError("LiteRT-LM Conversation.sendMessageAsync completed with 0 tokens; switching to raw Session fallback")
+                useRawSessionMode = true
+                withContext(engineDispatcher) {
+                    closeChatConversationLocked()
+                }
+                streamViaLiteRtRawSession(prompt, settings, onDelta)
+                return
+            }
             val parsed = ThinkTagParser.parse(replyBuilder.toString())
             val savedReply = parsed.visibleText.ifBlank { parsed.thinkingText }
             if (savedReply.isNotEmpty()) {
@@ -666,9 +750,10 @@ class LiteRtLmInferenceEngine(
                 while (rawSessionHistory.size > 8) rawSessionHistory.removeAt(0)
             }
         } catch (t: Throwable) {
+            if (t is TimeoutCancellationException) throw t
             if (t is CancellationException) throw t
             if (!emittedAny.get() && isLiteRtTemplateError(t)) {
-                // Switch permanently for this loaded bundle to raw Session + plain-string prompt template
+                logError("LiteRT-LM template error; switching permanently to raw Session fallback: ${t.message}")
                 useRawSessionMode = true
                 withContext(engineDispatcher) {
                     closeChatConversationLocked()
@@ -746,6 +831,9 @@ class LiteRtLmInferenceEngine(
 
         try {
             done.await()
+            if (replyBuilder.isEmpty() && !cancelRequested.get()) {
+                throw IllegalStateException("LiteRT-LM raw session completed with 0 tokens (promptChars=${formattedPrompt.length}).")
+            }
             val parsed = ThinkTagParser.parse(replyBuilder.toString())
             val savedReply = parsed.visibleText.ifBlank { parsed.thinkingText }
             if (savedReply.isNotEmpty()) {
@@ -774,7 +862,7 @@ class LiteRtLmInferenceEngine(
                 return@withContext Result.failure(IllegalStateException("No local model loaded."))
             }
             val snapshot = hardwareDetector.collectSnapshot()
-            val thermal = ThermalThrottlePolicy.evaluate(snapshot)
+            val thermal = ThermalThrottlePolicy.evaluate(snapshot, currentSettings.speedMode)
             if (thermal.shouldBlockInference) {
                 val msg = thermal.warningMessage ?: "Device is overheating; generation paused."
                 _state.update { it.copy(thermalWarning = msg, lastError = msg) }
@@ -799,11 +887,18 @@ class LiteRtLmInferenceEngine(
                             isMemoryCritical = { hardwareDetector.isMemoryCritical() }
                         )
                     }
+                } catch (tce: TimeoutCancellationException) {
+                    llamaCppRunner.cancelGeneration()
+                    val friendly = toPlainLanguageInferenceError(tce)
+                    logError("generateSingleTurn (llama.cpp) timed out: $friendly", tce)
+                    _state.update { it.copy(lastError = friendly) }
+                    Result.failure(IllegalStateException(friendly, tce))
                 } catch (ce: CancellationException) {
                     llamaCppRunner.cancelGeneration()
                     throw ce
                 } catch (t: Throwable) {
                     val friendly = toPlainLanguageInferenceError(t)
+                    logError("generateSingleTurn (llama.cpp) failed: $friendly", t)
                     _state.update { it.copy(lastError = friendly) }
                     Result.failure(IllegalStateException(friendly, t))
                 } finally {
@@ -825,6 +920,7 @@ class LiteRtLmInferenceEngine(
                         try {
                             runLiteRtSingleTurnViaConversation(eng, prompt, systemInstruction, temperature, topP, topK)
                         } catch (t: Throwable) {
+                            if (t is TimeoutCancellationException) throw t
                             if (t is CancellationException) throw t
                             if (isLiteRtTemplateError(t)) {
                                 useRawSessionMode = true
@@ -836,12 +932,20 @@ class LiteRtLmInferenceEngine(
                     }
                 }
                 Result.success(output)
+            } catch (tce: TimeoutCancellationException) {
+                runCatching { activeSingleTurnConversation?.cancelProcess() }
+                runCatching { activeRawSession?.cancelProcess() }
+                val friendly = toPlainLanguageInferenceError(tce)
+                logError("generateSingleTurn (LiteRT) timed out: $friendly", tce)
+                _state.update { it.copy(lastError = friendly) }
+                Result.failure(IllegalStateException(friendly, tce))
             } catch (ce: CancellationException) {
                 runCatching { activeSingleTurnConversation?.cancelProcess() }
                 runCatching { activeRawSession?.cancelProcess() }
                 throw ce
             } catch (t: Throwable) {
                 val friendly = toPlainLanguageInferenceError(t)
+                logError("generateSingleTurn (LiteRT) failed: $friendly", t)
                 _state.update { it.copy(lastError = friendly) }
                 Result.failure(IllegalStateException(friendly, t))
             } finally {
@@ -1096,12 +1200,31 @@ class LiteRtLmInferenceEngine(
     }
 
     private fun extractLiteRtMessageText(message: com.google.ai.edge.litertlm.Message): String {
-        val contentsText = runCatching { message.contents.toString() }.getOrNull()
-        return if (!contentsText.isNullOrEmpty()) contentsText else message.toString()
+        val contentsText = runCatching {
+            val items = message.contents.contents
+            if (items.isNotEmpty()) {
+                items.joinToString("") { content ->
+                    when (content) {
+                        is com.google.ai.edge.litertlm.Content.Text -> content.text
+                        else -> content.toString()
+                    }
+                }
+            } else {
+                ""
+            }
+        }.getOrDefault("")
+        val thoughtText = runCatching { message.channels["thought"].orEmpty() }.getOrDefault("")
+        return when {
+            contentsText.isNotEmpty() -> contentsText
+            thoughtText.isNotEmpty() -> "<think>$thoughtText</think>"
+            else -> ""
+        }
     }
 
     companion object {
+        private const val LOG_TAG = "LocalMindInference"
         const val DEFAULT_GENERATION_TIMEOUT_MS = 180_000L
+        const val DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 45_000L
         const val DEFAULT_SINGLE_TURN_TIMEOUT_MS = 90_000L
         private val liteRtNativeLoaded = AtomicBoolean(false)
 

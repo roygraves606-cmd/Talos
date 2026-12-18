@@ -405,8 +405,10 @@ class HistoryManagementTest {
                 .performScrollTo()
                 .assertExists()
                 .performClick()
-            composeRule.waitForIdle()
-            assertEquals(0, composeRule.onAllNodesWithTag("delete_download_history_${testHist.id}").fetchSemanticsNodes().size)
+            composeRule.waitUntil(timeoutMillis = 3_000L) {
+                composeRule.onAllNodesWithTag("delete_download_history_${testHist.id}")
+                    .fetchSemanticsNodes().isEmpty()
+            }
         } finally {
             db.downloadHistoryDao().deleteById(testHist.id)
         }

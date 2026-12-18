@@ -55,6 +55,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import com.example.data.local.ThemeMode
 import com.example.data.local.WorkstationPreferences
 import com.example.documents.DocumentTemplateType
@@ -62,6 +64,7 @@ import com.example.documents.DownloadedExportResult
 import com.example.documents.WorkspaceDownloadHelper
 import com.example.documents.WorkspaceFileInfo
 import com.example.hardware.ModelCompatibilityManager
+import com.example.inference.InferenceSpeedMode
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusDotPill
 import java.io.File
@@ -258,6 +261,7 @@ fun FilesScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     prefs: WorkstationPreferences,
@@ -265,7 +269,8 @@ fun SettingsScreen(
     onSetTheme: (ThemeMode) -> Unit,
     onSetOfflineMode: (Boolean) -> Unit,
     onSaveHfToken: (String) -> Unit,
-    onUpdateFileDeleteConfirmation: (Boolean) -> Unit
+    onUpdateFileDeleteConfirmation: (Boolean) -> Unit,
+    onSetSpeedMode: (InferenceSpeedMode) -> Unit = {}
 ) {
     var hfTokenInput by remember { mutableStateOf("") }
 
@@ -278,6 +283,43 @@ fun SettingsScreen(
     ) {
         item {
             Text("Settings & Security", style = MaterialTheme.typography.headlineSmall)
+        }
+
+        // Performance & Speed Tuning
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Inference Speed & 3B Tuning", style = MaterialTheme.typography.titleMedium)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        InferenceSpeedMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = prefs.speedMode == mode,
+                                onClick = { onSetSpeedMode(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier.testTag("settings_speed_chip_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Text(
+                        text = prefs.speedMode.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Tip for 3B models in ~4.5 GB free RAM: pick Q4_K_M (~1.9 GB), Q4_0 (~1.7 GB), or Q3_K_M (~1.5 GB) GGUF, or a GPU-capable .litertlm bundle, and use Fast or Max Speed (1024 context).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
 
         // Theme & Privacy Mode

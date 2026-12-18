@@ -247,54 +247,78 @@ object RoleplayPromptEngine {
     fun buildEffectiveSystemPrompt(
         character: RoleplayCharacterDraft,
         userName: String,
-        recentMessagesAndPrompt: List<String> = emptyList()
+        recentMessagesAndPrompt: List<String> = emptyList(),
+        maxTotalChars: Int = 2800
     ): String {
         val charName = character.effectiveCharName
         val resolvedUser = userName.trim().ifBlank { "User" }
+        val budget = maxTotalChars.coerceAtLeast(600)
         val sb = StringBuilder()
 
-        sb.append(replaceMacros(character.systemPrompt.ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT }, charName, resolvedUser))
+        fun appendSection(section: String) {
+            if (section.isBlank()) return
+            val remaining = budget - sb.length
+            if (remaining <= 24) return
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            val avail = (budget - sb.length).coerceAtLeast(0)
+            if (avail > 0) {
+                sb.append(if (section.length <= avail) section else section.take(avail))
+            }
+        }
+
+        val coreSystem = replaceMacros(
+            character.systemPrompt.ifBlank { RoleplayCharacterDraft.DEFAULT_ROLEPLAY_SYSTEM_PROMPT },
+            charName,
+            resolvedUser
+        ).trim().take((budget * 0.35).toInt().coerceAtLeast(320))
+        sb.append(coreSystem)
 
         if (character.description.isNotBlank()) {
-            sb.append("\n\n[Character Description of ").append(charName).append("]\n")
-            sb.append(replaceMacros(character.description, charName, resolvedUser))
+            val desc = replaceMacros(character.description, charName, resolvedUser).trim().take(700)
+            appendSection("[Character Description of $charName]\n$desc")
         }
 
         if (character.personality.isNotBlank()) {
-            sb.append("\n\n[Personality of ").append(charName).append("]\n")
-            sb.append(replaceMacros(character.personality, charName, resolvedUser))
+            val pers = replaceMacros(character.personality, charName, resolvedUser).trim().take(600)
+            appendSection("[Personality of $charName]\n$pers")
         }
 
         if (character.scenario.isNotBlank()) {
-            sb.append("\n\n[Scenario]\n")
-            sb.append(replaceMacros(character.scenario, charName, resolvedUser))
-        }
-
-        if (character.exampleDialogues.isNotEmpty()) {
-            sb.append("\n\n[Example Dialogues]\n")
-            character.exampleDialogues.forEachIndexed { idx, turn ->
-                if (idx > 0) sb.append("\n")
-                if (turn.user.isNotBlank()) {
-                    sb.append(resolvedUser).append(": ").append(replaceMacros(turn.user, charName, resolvedUser)).append("\n")
-                }
-                if (turn.character.isNotBlank()) {
-                    sb.append(charName).append(": ").append(replaceMacros(turn.character, charName, resolvedUser)).append("\n")
-                }
-            }
+            val scen = replaceMacros(character.scenario, charName, resolvedUser).trim().take(500)
+            appendSection("[Scenario]\n$scen")
         }
 
         val matchedLore = matchLorebookEntries(character.lorebook, recentMessagesAndPrompt)
         if (matchedLore.isNotEmpty()) {
-            sb.append("\n\n[World & Lore Context]\n")
-            matchedLore.forEach { lore ->
-                sb.append("- ").append(lore.key.trim()).append(": ")
-                    .append(replaceMacros(lore.value.trim(), charName, resolvedUser)).append("\n")
-            }
+            val loreText = buildString {
+                append("[World & Lore Context]\n")
+                matchedLore.take(3).forEach { lore ->
+                    append("- ").append(lore.key.trim()).append(": ")
+                        .append(replaceMacros(lore.value.trim(), charName, resolvedUser).take(220)).append("\n")
+                }
+            }.trimEnd()
+            appendSection(loreText)
+        }
+
+        if (character.exampleDialogues.isNotEmpty()) {
+            val examplesText = buildString {
+                append("[Example Dialogues]\n")
+                character.exampleDialogues.take(2).forEachIndexed { idx, turn ->
+                    if (idx > 0) append("\n")
+                    if (turn.user.isNotBlank()) {
+                        append(resolvedUser).append(": ").append(replaceMacros(turn.user, charName, resolvedUser).take(200)).append("\n")
+                    }
+                    if (turn.character.isNotBlank()) {
+                        append(charName).append(": ").append(replaceMacros(turn.character, charName, resolvedUser).take(240)).append("\n")
+                    }
+                }
+            }.trimEnd()
+            appendSection(examplesText)
         }
 
         if (character.postHistoryInstructions.isNotBlank()) {
-            sb.append("\n\n[Post-History Instructions]\n")
-            sb.append(replaceMacros(character.postHistoryInstructions, charName, resolvedUser))
+            val post = replaceMacros(character.postHistoryInstructions, charName, resolvedUser).trim().take(360)
+            appendSection("[Post-History Instructions]\n$post")
         }
 
         return sb.toString().trim()

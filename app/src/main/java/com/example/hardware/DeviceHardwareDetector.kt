@@ -39,7 +39,8 @@ data class DeviceHardwareSnapshot(
     val isCharging: Boolean,
     val batteryTemperatureC: Float,
     val isLowMemorySystemFlag: Boolean,
-    val capturedAtMs: Long = System.currentTimeMillis()
+    val capturedAtMs: Long = System.currentTimeMillis(),
+    val performanceCoreCount: Int = (cpuCores / 2).coerceIn(2, cpuCores.coerceAtLeast(2))
 ) {
     val totalPhysicalRamGb: Double get() = totalPhysicalRamBytes / BYTES_PER_GB
     val availablePhysicalRamGb: Double get() = availablePhysicalRamBytes / BYTES_PER_GB
@@ -97,6 +98,7 @@ open class DeviceHardwareDetector(private val context: Context) {
         val availRam = if (totalRam > 0L) rawAvail.coerceIn(0L, totalRam) else rawAvail
         val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
         val primaryArch = abis.firstOrNull() ?: System.getProperty("os.arch").orEmpty()
+        val logicalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         return DeviceHardwareSnapshot(
             manufacturer = Build.MANUFACTURER.orEmpty().replaceFirstChar { it.uppercase() },
             model = Build.MODEL.orEmpty(),
@@ -105,7 +107,7 @@ open class DeviceHardwareDetector(private val context: Context) {
             apiLevel = Build.VERSION.SDK_INT,
             cpuArchitecture = primaryArch,
             supportedAbis = abis,
-            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            cpuCores = logicalCores,
             totalPhysicalRamBytes = totalRam,
             availablePhysicalRamBytes = availRam,
             appRamUsedBytes = 0L,
@@ -122,7 +124,8 @@ open class DeviceHardwareDetector(private val context: Context) {
             batteryLevelPercent = 100,
             isCharging = false,
             batteryTemperatureC = 25f,
-            isLowMemorySystemFlag = memInfo.lowMemory
+            isLowMemorySystemFlag = memInfo.lowMemory,
+            performanceCoreCount = (logicalCores / 2).coerceIn(2, logicalCores.coerceAtLeast(2))
         )
     }
 
@@ -183,6 +186,12 @@ open class DeviceHardwareDetector(private val context: Context) {
 
         val thermal = readThermalStatus()
         val battery = readBatteryStatus()
+        val logicalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val perfCores = if (!isRobolectricEnvironment()) {
+            detectPerformanceCoreCount(logicalCores)
+        } else {
+            (logicalCores / 2).coerceIn(2, logicalCores.coerceAtLeast(2))
+        }
 
         return DeviceHardwareSnapshot(
             manufacturer = Build.MANUFACTURER.orEmpty().replaceFirstChar { it.uppercase() },
@@ -192,7 +201,7 @@ open class DeviceHardwareDetector(private val context: Context) {
             apiLevel = Build.VERSION.SDK_INT,
             cpuArchitecture = primaryArch,
             supportedAbis = abis,
-            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            cpuCores = logicalCores,
             totalPhysicalRamBytes = totalRam,
             availablePhysicalRamBytes = availRam,
             appRamUsedBytes = appRamUsed,
@@ -209,7 +218,8 @@ open class DeviceHardwareDetector(private val context: Context) {
             batteryLevelPercent = battery.level,
             isCharging = battery.isCharging,
             batteryTemperatureC = battery.temperatureC,
-            isLowMemorySystemFlag = memInfo.lowMemory
+            isLowMemorySystemFlag = memInfo.lowMemory,
+            performanceCoreCount = perfCores
         )
     }
 
@@ -227,7 +237,7 @@ open class DeviceHardwareDetector(private val context: Context) {
         return if (totalRam > 0L) rawAvail.coerceIn(0L, totalRam) else rawAvail
     }
 
-    fun isMemoryCritical(): Boolean {
+    open fun isMemoryCritical(): Boolean {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         runCatching { activityManager?.getMemoryInfo(memInfo) }
@@ -427,5 +437,26 @@ open class DeviceHardwareDetector(private val context: Context) {
     private fun calculateDirectorySize(dir: File): Long {
         if (!dir.exists()) return 0L
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    private fun detectPerformanceCoreCount(logicalCores: Int): Int {
+        val safeTotal = logicalCores.coerceAtLeast(2)
+        val freqs = (0 until safeTotal).mapNotNull { idx ->
+            runCatching {
+                val f = File("/sys/devices/system/cpu/cpu$idx/cpufreq/cpuinfo_max_freq")
+                if (f.exists() && f.canRead()) f.readText().trim().toLongOrNull() else null
+            }.getOrNull()
+        }
+        if (freqs.size < 2) {
+            return (safeTotal / 2).coerceIn(2, safeTotal)
+        }
+        val minFreq = freqs.min()
+        val maxFreq = freqs.max()
+        if (maxFreq <= minFreq) {
+            return (safeTotal / 2).coerceIn(2, minOf(safeTotal, 6))
+        }
+        val threshold = minFreq + ((maxFreq - minFreq) * 0.45).toLong()
+        val fastCount = freqs.count { it >= threshold }
+        return fastCount.coerceIn(2, safeTotal)
     }
 }

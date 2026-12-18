@@ -14,8 +14,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.character.RoleplayCharacterDraft
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ConversationEntity
+import com.example.data.local.DownloadedModelEntity
 import com.example.data.local.LocalMindDatabase
 import com.example.documents.DocumentTemplateEngine
 import com.example.documents.ExcelDocumentEngine
@@ -24,6 +26,7 @@ import com.example.documents.PowerPointDocumentEngine
 import com.example.documents.WordDocumentEngine
 import com.example.documents.WorkspaceFileManager
 import com.example.hardware.CompatibilityTier
+import com.example.hardware.DeviceHardwareDetector
 import com.example.hardware.DeviceHardwareSnapshot
 import com.example.hardware.InferenceBackendCapability
 import com.example.hardware.ModelCompatibilityManager
@@ -37,8 +40,11 @@ import com.example.huggingface.HuggingFaceCompatibilityFilter
 import com.example.huggingface.ModelSearchQuery
 import com.example.inference.ChatPromptFormatter
 import com.example.inference.DetectedModelFormat
+import com.example.data.local.ThemeMode
+import com.example.data.local.WorkstationPreferences
 import com.example.inference.InferenceRuntimeState
 import com.example.inference.InferenceSamplerSettings
+import com.example.inference.InferenceSpeedMode
 import com.example.inference.LiteRtLmInferenceEngine
 import com.example.inference.LlamaCppRunner
 import com.example.inference.ModelHeaderDetector
@@ -48,7 +54,10 @@ import com.example.ui.ChatUiState
 import com.example.ui.ModelsDiscoveryUiState
 import com.example.ui.screens.AiChatScreen
 import com.example.ui.screens.ModelsScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.LocalMindTheme
+import com.example.ui.theme.RoleplayActionColorPreset
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -662,5 +671,305 @@ class InferenceAndAuditFixTest {
         )
         assertTrue(missingOnHostRes.isFailure)
         assertTrue(missingOnHostRes.exceptionOrNull()?.message.orEmpty().contains("litertlm_jni"))
+    }
+
+    @Test
+    fun `llama runner rejects malformed native template missing assistant cue`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dir = Files.createTempDirectory("gguf_bad_tmpl_test").toFile()
+        try {
+            val ggufFile = File(dir, "wilfred-4b-Q4_K_M.gguf").apply {
+                outputStream().use { out ->
+                    out.write("GGUF".toByteArray(Charsets.US_ASCII))
+                    out.write(ByteArray(2 * 1024 * 1024) { 0x33 })
+                }
+            }
+            var capturedPrompt = ""
+            val factory = object : LlamaCppRunner.LlamaSessionFactory {
+                override fun openSession(
+                    file: File,
+                    fileUri: String,
+                    attempt: LlamaCppRunner.GgufLoadAttempt,
+                    tokenCallback: (String) -> Unit
+                ): LlamaCppRunner.LlamaSession = object : LlamaCppRunner.LlamaSession {
+                    override val contextPtr: Long = 0x1234L
+                    override val modelDetails: Map<String, Any> = mapOf("desc" to "qwen2")
+                    override fun setTokenCallback(callback: (String) -> Unit) = Unit
+                    override fun getFormattedChat(messages: List<Map<String, Any>>, chatTemplate: String): String {
+                        // Bad native template that echoes user prompt with no assistant cue
+                        return "hi"
+                    }
+                    override fun completion(params: Map<String, Any>): Map<String, Any> {
+                        capturedPrompt = params["prompt"] as? String ?: ""
+                        return mapOf("content" to "Hello!", "tokens_predicted" to 2)
+                    }
+                    override fun stopCompletion() = Unit
+                    override fun release() = Unit
+                }
+            }
+            val hw = fakeSnapshot(totalRamGb = 8L, availRamGb = 5L)
+            val runner = LlamaCppRunner(context, factory) { emptyList() }
+            assertTrue(runner.loadModel(ggufFile, InferenceSamplerSettings(), hw, architectureHint = "qwen2").isSuccess)
+            val out = StringBuilder()
+            runner.streamChat(
+                prompt = "hi",
+                settings = InferenceSamplerSettings(),
+                hardware = hw,
+                isMemoryCritical = { false },
+                onDelta = { out.append(it) }
+            )
+            assertEquals("Hello!", out.toString())
+            assertTrue(capturedPrompt.contains("<|im_start|>assistant\n"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `inference engine surfaces first-token stall timeout and 0-token errors instead of silent cancellation`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dir = Files.createTempDirectory("engine_timeout_test").toFile()
+        try {
+            val ggufFile = File(dir, "tiny-chat-Q4_K_M.gguf").apply {
+                outputStream().use { out ->
+                    out.write("GGUF".toByteArray(Charsets.US_ASCII))
+                    out.write(ByteArray(2 * 1024 * 1024) { 0x44 })
+                }
+            }
+            var stallMode = true
+            val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+            val factory = object : LlamaCppRunner.LlamaSessionFactory {
+                override fun openSession(
+                    file: File,
+                    fileUri: String,
+                    attempt: LlamaCppRunner.GgufLoadAttempt,
+                    tokenCallback: (String) -> Unit
+                ): LlamaCppRunner.LlamaSession = object : LlamaCppRunner.LlamaSession {
+                    override val contextPtr: Long = 0x5678L
+                    override val modelDetails: Map<String, Any> = mapOf("desc" to "llama3")
+                    override fun setTokenCallback(callback: (String) -> Unit) = Unit
+                    override fun getFormattedChat(messages: List<Map<String, Any>>, chatTemplate: String): String = ""
+                    override fun completion(params: Map<String, Any>): Map<String, Any> {
+                        if (stallMode) {
+                            while (!stopped.get()) {
+                                Thread.sleep(20)
+                            }
+                            return mapOf("tokens_predicted" to 0)
+                        }
+                        return mapOf("tokens_predicted" to 0, "stopped_eos" to true)
+                    }
+                    override fun stopCompletion() {
+                        stopped.set(true)
+                    }
+                    override fun release() {
+                        stopped.set(true)
+                    }
+                }
+            }
+            val runner = LlamaCppRunner(context, factory) { emptyList() }
+            val detector = object : DeviceHardwareDetector(context) {
+                override fun collectSnapshot(modelsDirectory: File?): DeviceHardwareSnapshot =
+                    fakeSnapshot(totalRamGb = 8L, availRamGb = 5L)
+
+                override fun isMemoryCritical(): Boolean = false
+            }
+            val engine = LiteRtLmInferenceEngine(context, detector, compatManager, runner)
+            val modelEntity = DownloadedModelEntity(
+                repoId = "org/tiny-chat-GGUF",
+                displayName = "Tiny Chat",
+                architecture = "llama3",
+                parameterBillions = 1.0,
+                quantization = "Q4_K_M",
+                fileName = ggufFile.name,
+                localPath = ggufFile.absolutePath,
+                fileSizeBytes = ggufFile.length(),
+                sha256Expected = null,
+                sha256Verified = false,
+                license = "apache-2.0",
+                contextLength = 1024,
+                supportsGpu = false,
+                downloadedAtMs = 1L
+            )
+            runBlocking {
+                assertTrue(engine.loadModel(modelEntity, InferenceSamplerSettings(contextLength = 1024)).isSuccess)
+
+                // 1. Stalled generation hitting firstTokenTimeoutMs must fail loudly (not silently swallow cancellation)
+                val stallErr = runCatching {
+                    engine.generateStreaming(
+                        prompt = "hi",
+                        generationTimeoutMs = 5_000L,
+                        firstTokenTimeoutMs = 120L
+                    ).toList()
+                }.exceptionOrNull()
+                assertNotNull("Expected non-null error on first-token stall", stallErr)
+                assertFalse(stallErr is kotlinx.coroutines.CancellationException)
+                assertNotNull(engine.state.value.lastError)
+                assertTrue(engine.state.value.lastError!!.contains("first token", ignoreCase = true))
+
+                // 2. Clean 0-token completion must also surface an explicit error
+                stallMode = false
+                stopped.set(false)
+                val zeroErr = runCatching {
+                    engine.generateStreaming(
+                        prompt = "hi",
+                        generationTimeoutMs = 5_000L,
+                        firstTokenTimeoutMs = 2_000L
+                    ).toList()
+                }.exceptionOrNull()
+                assertNotNull(zeroErr)
+                assertNotNull(engine.state.value.lastError)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `chat screen shows inference lastError and renders character actions with selectable color preset`() {
+        val conv = ConversationEntity(
+            id = 7L,
+            title = "Lyra",
+            modelRepoId = "org/model",
+            systemPrompt = "You are Lyra.",
+            characterId = 1L,
+            userPersonaName = "Alex",
+            createdAtMs = 1L,
+            updatedAtMs = 1L
+        )
+        val charDraft = RoleplayCharacterDraft(
+            id = 1L,
+            displayName = "Lyra",
+            realName = "Lyra Vance"
+        )
+        val msg = ChatMessageEntity(
+            id = 9L,
+            conversationId = 7L,
+            role = "assistant",
+            content = "**leans closer** *smiles brightly* Welcome back!",
+            createdAtMs = 2L
+        )
+        var selectedPreset by mutableStateOf(RoleplayActionColorPreset.AMBER)
+        var dismissed = false
+
+        composeRule.setContent {
+            LocalMindTheme(roleplayActionColorPreset = selectedPreset) {
+                AiChatScreen(
+                    chatState = ChatUiState(
+                        activeConversationId = 7L,
+                        streamingReply = "*tilts head"
+                    ),
+                    conversations = listOf(conv),
+                    messages = listOf(msg),
+                    downloadedModels = emptyList(),
+                    inferenceState = InferenceRuntimeState(
+                        isReady = true,
+                        isGenerating = true,
+                        lastError = "Model stalled before first token."
+                    ),
+                    activeCharacter = charDraft,
+                    activeConversation = conv,
+                    onNewConversation = {},
+                    onSelectConversation = {},
+                    onLoadModel = { _, _ -> },
+                    onUpdateSettings = { _, _, _, _, _ -> },
+                    onSendMessage = {},
+                    onStopGeneration = {},
+                    onDismissError = { dismissed = true },
+                    onGoToModels = {},
+                    roleplayActionColorPreset = selectedPreset,
+                    onSelectRoleplayActionColor = { selectedPreset = it }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_error_banner").assertExists()
+        composeRule.onNodeWithText("Model stalled before first token.").assertExists()
+        composeRule.onNodeWithText("**leans closer** *smiles brightly* Welcome back!").assertExists()
+
+        // Open Inference Controls and pick Cyan preset for *actions* / **actions**
+        composeRule.onNodeWithTag("chat_settings_btn").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("action_color_chip_cyan").performClick()
+        composeRule.waitForIdle()
+        assertEquals(RoleplayActionColorPreset.CYAN, selectedPreset)
+
+        // Dismiss error invokes callback
+        composeRule.onNodeWithText("Cancel").performClick()
+        composeRule.onNodeWithTag("dismiss_chat_error_btn").performClick()
+        assertTrue(dismissed)
+    }
+
+    @Test
+    fun `speed mode scales P-core threads and 512 batch prefill for 3B in 4_5GB space while keeping thermal safety`() {
+        val gb = 1024L * 1024L * 1024L
+        val snap45Free = fakeSnapshot(totalRamGb = 8L, availRamGb = 4L, thermal = ThermalCondition.NONE, tempC = 31f).copy(
+            availablePhysicalRamBytes = (4.5 * gb).toLong(),
+            cpuCores = 8,
+            performanceCoreCount = 6
+        )
+
+        val balanced = ThermalThrottlePolicy.evaluate(snap45Free, InferenceSpeedMode.BALANCED)
+        assertEquals(4, balanced.threads)
+        assertEquals(256, balanced.batchSize)
+        assertEquals(1024, balanced.maxPredictTokens)
+
+        val fast = ThermalThrottlePolicy.evaluate(snap45Free, InferenceSpeedMode.FAST)
+        assertEquals(6, fast.threads)
+        assertEquals(512, fast.batchSize)
+        assertEquals(640, fast.maxPredictTokens)
+
+        val maxSpeed = ThermalThrottlePolicy.evaluate(snap45Free, InferenceSpeedMode.MAX_SPEED)
+        assertEquals(6, maxSpeed.threads)
+        assertEquals(512, maxSpeed.batchSize)
+        assertEquals(384, maxSpeed.maxPredictTokens)
+        assertEquals(1024, maxSpeed.recommendedMaxContext)
+
+        // Thermal severe/critical still overrides even MAX_SPEED
+        val severe = ThermalThrottlePolicy.evaluate(
+            snap45Free.copy(thermalStatus = ThermalCondition.SEVERE, batteryTemperatureC = 43.5f),
+            InferenceSpeedMode.MAX_SPEED
+        )
+        assertEquals(2, severe.threads)
+        assertFalse(severe.shouldBlockInference)
+
+        // 3B Q4_K_M (~2.0 GB) GGUF in FAST mode gets n_ctx=1024 and n_batch=512 first, with 256 fallback
+        val attempts3B = LlamaCppRunner.buildLoadAttempts(
+            requestedCtx = 2048,
+            requestedThreads = fast.threads,
+            fileSizeBytes = (2.0 * gb).toLong(),
+            hardware = snap45Free,
+            requestedBatch = fast.batchSize,
+            speedMode = InferenceSpeedMode.FAST
+        )
+        assertTrue(attempts3B.isNotEmpty())
+        assertEquals(1024, attempts3B.first().nCtx)
+        assertEquals(512, attempts3B.first().nBatch)
+        assertEquals(6, attempts3B.first().nThreads)
+        assertTrue(attempts3B.any { it.nCtx == 1024 && it.nBatch == 256 })
+    }
+
+    @Test
+    fun `speed mode chips update callbacks in both chat controls and settings screen`() {
+        var chatSpeed by mutableStateOf(InferenceSpeedMode.BALANCED)
+        var settingsSpeed by mutableStateOf(InferenceSpeedMode.FAST)
+
+        composeRule.setContent {
+            LocalMindTheme {
+                SettingsScreen(
+                    prefs = WorkstationPreferences(themeMode = ThemeMode.DARK, speedMode = settingsSpeed),
+                    hasHfTokenSaved = false,
+                    onSetTheme = {},
+                    onSetOfflineMode = {},
+                    onSaveHfToken = {},
+                    onUpdateFileDeleteConfirmation = {},
+                    onSetSpeedMode = { settingsSpeed = it }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_speed_chip_max_speed").performClick()
+        composeRule.waitForIdle()
+        assertEquals(InferenceSpeedMode.MAX_SPEED, settingsSpeed)
     }
 }

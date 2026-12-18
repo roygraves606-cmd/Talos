@@ -11,6 +11,8 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.inference.InferenceSpeedMode
+import com.example.ui.theme.RoleplayActionColorPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -34,7 +36,9 @@ data class WorkstationPreferences(
     val defaultTopK: Int = 40,
     val defaultContextLength: Int = 2048,
     val requireFileDeleteConfirmation: Boolean = true,
-    val activeModelRepoId: String? = null
+    val activeModelRepoId: String? = null,
+    val roleplayActionColor: RoleplayActionColorPreset = RoleplayActionColorPreset.AMBER,
+    val speedMode: InferenceSpeedMode = InferenceSpeedMode.FAST
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -44,6 +48,12 @@ class PreferencesRepository(private val context: Context) {
         .map { prefs ->
             val themeStr = prefs[KEY_THEME_MODE] ?: ThemeMode.DARK.name
             val theme = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.DARK)
+            val actionColorStr = prefs[KEY_ROLEPLAY_ACTION_COLOR] ?: RoleplayActionColorPreset.AMBER.name
+            val actionColor = runCatching { RoleplayActionColorPreset.valueOf(actionColorStr) }
+                .getOrDefault(RoleplayActionColorPreset.AMBER)
+            val speedStr = prefs[KEY_SPEED_MODE] ?: InferenceSpeedMode.FAST.name
+            val speedMode = runCatching { InferenceSpeedMode.valueOf(speedStr) }
+                .getOrDefault(InferenceSpeedMode.FAST)
             WorkstationPreferences(
                 themeMode = theme,
                 offlineMode = prefs[KEY_OFFLINE_MODE] ?: false,
@@ -52,7 +62,9 @@ class PreferencesRepository(private val context: Context) {
                 defaultTopK = (prefs[KEY_TOP_K] ?: 40).coerceIn(1, 100),
                 defaultContextLength = (prefs[KEY_CONTEXT_LEN] ?: 2048).coerceIn(512, 8192),
                 requireFileDeleteConfirmation = prefs[KEY_REQ_DELETE_CONFIRM] ?: true,
-                activeModelRepoId = prefs[KEY_ACTIVE_MODEL_REPO]
+                activeModelRepoId = prefs[KEY_ACTIVE_MODEL_REPO],
+                roleplayActionColor = actionColor,
+                speedMode = speedMode
             )
         }
 
@@ -85,6 +97,18 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun setRoleplayActionColor(preset: RoleplayActionColorPreset) {
+        context.dataStore.edit {
+            it[KEY_ROLEPLAY_ACTION_COLOR] = preset.name
+        }
+    }
+
+    suspend fun setSpeedMode(mode: InferenceSpeedMode) {
+        context.dataStore.edit {
+            it[KEY_SPEED_MODE] = mode.name
+        }
+    }
+
     companion object {
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_OFFLINE_MODE = booleanPreferencesKey("offline_mode")
@@ -94,5 +118,7 @@ class PreferencesRepository(private val context: Context) {
         private val KEY_CONTEXT_LEN = intPreferencesKey("default_context_length")
         private val KEY_REQ_DELETE_CONFIRM = booleanPreferencesKey("require_delete_confirm")
         private val KEY_ACTIVE_MODEL_REPO = stringPreferencesKey("active_model_repo_id")
+        private val KEY_ROLEPLAY_ACTION_COLOR = stringPreferencesKey("roleplay_action_color")
+        private val KEY_SPEED_MODE = stringPreferencesKey("inference_speed_mode")
     }
 }

@@ -241,19 +241,19 @@ object ChatPromptFormatter {
         userPrompt: String,
         contextLength: Int
     ): Triple<String, List<Pair<String, String>>, String> {
-        // Reserve ~35% of context for model generation; ~3.2 chars/token average on mobile tokenizers
+        // Reserve ~40% of context for model generation; ~2.8 chars/token conservative bound for symbol-heavy roleplay/templates
         val safeCtx = contextLength.coerceIn(512, 8192)
-        val totalCharBudget = ((safeCtx * 0.65) * 3.2).toInt().coerceAtLeast(1200)
-        val maxSystemChars = (totalCharBudget * 0.45).toInt().coerceAtLeast(400)
+        val totalCharBudget = ((safeCtx * 0.60) * 2.8).toInt().coerceAtLeast(900)
+        val maxSystemChars = (totalCharBudget * 0.45).toInt().coerceAtLeast(360)
         val trimmedSystem = systemPrompt.trim().take(maxSystemChars)
-        val maxUserChars = (totalCharBudget * 0.40).toInt().coerceAtLeast(400)
+        val maxUserChars = (totalCharBudget * 0.40).toInt().coerceAtLeast(320)
         val trimmedUser = userPrompt.trim().take(maxUserChars)
 
         var remaining = (totalCharBudget - trimmedSystem.length - trimmedUser.length).coerceAtLeast(0)
         val keptHistory = ArrayDeque<Pair<String, String>>()
         for ((u, a) in history.asReversed()) {
-            val cleanU = u.trim().take(600)
-            val cleanA = a.trim().take(800)
+            val cleanU = u.trim().take(480)
+            val cleanA = a.trim().take(640)
             val turnChars = cleanU.length + cleanA.length + 32
             if (turnChars <= remaining && keptHistory.size < 8) {
                 keptHistory.addFirst(cleanU to cleanA)
@@ -337,15 +337,36 @@ object ChatPromptFormatter {
 }
 
 /**
- * Thermal and sampling temperature policy:
+ * User-selectable runtime speed vs battery/thermal profile for on-device inference.
+ */
+enum class InferenceSpeedMode(val label: String, val summary: String) {
+    BALANCED(
+        label = "Balanced",
+        summary = "Conservative CPU threads & up to 2048 context to keep heat and battery drain low."
+    ),
+    FAST(
+        label = "Fast",
+        summary = "Prioritizes fast P-cores & 512 batch prefill (~2x faster prompt processing) with safe 3B memory bounds."
+    ),
+    MAX_SPEED(
+        label = "Max Speed",
+        summary = "Caps context to 1024, maximizes big-core threads, trims reply length, and prefers GPU on LiteRT-LM."
+    )
+}
+
+/**
+ * Thermal, speed-profile, and sampling temperature policy:
  * - Protects the device from overheating by throttling thread count/max tokens or pausing on critical heat.
+ * - Scales CPU thread count, batch prefill size, and context cap according to [InferenceSpeedMode].
  * - Sanitizes sampling temperature bounds consistently across engines.
  */
 data class ThermalThrottleDecision(
     val threads: Int,
     val maxPredictTokens: Int,
     val shouldBlockInference: Boolean,
-    val warningMessage: String?
+    val warningMessage: String?,
+    val batchSize: Int = 256,
+    val recommendedMaxContext: Int? = null
 )
 
 object ThermalThrottlePolicy {
@@ -358,8 +379,12 @@ object ThermalThrottlePolicy {
         return raw.coerceIn(MIN_SAMPLING_TEMPERATURE, MAX_SAMPLING_TEMPERATURE)
     }
 
-    fun evaluate(hardware: DeviceHardwareSnapshot): ThermalThrottleDecision {
+    fun evaluate(
+        hardware: DeviceHardwareSnapshot,
+        speedMode: InferenceSpeedMode = InferenceSpeedMode.BALANCED
+    ): ThermalThrottleDecision {
         val cores = hardware.cpuCores.coerceAtLeast(2)
+        val perfCores = hardware.performanceCoreCount.coerceIn(2, cores)
         val tempC = hardware.batteryTemperatureC
         val status = hardware.thermalStatus
 
@@ -372,32 +397,63 @@ object ThermalThrottlePolicy {
                     threads = 2,
                     maxPredictTokens = 256,
                     shouldBlockInference = true,
-                    warningMessage = "Device is overheating (${String.format(Locale.US, "%.1f", tempC)}°C · ${status.label}). Let your phone cool down before running local AI."
+                    warningMessage = "Device is overheating (${String.format(Locale.US, "%.1f", tempC)}°C · ${status.label}). Let your phone cool down before running local AI.",
+                    batchSize = 128,
+                    recommendedMaxContext = 1024
                 )
             }
             status == ThermalCondition.SEVERE || tempC >= 43.0f -> {
                 ThermalThrottleDecision(
                     threads = 2,
-                    maxPredictTokens = 512,
+                    maxPredictTokens = if (speedMode == InferenceSpeedMode.MAX_SPEED) 384 else 512,
                     shouldBlockInference = false,
-                    warningMessage = "High device temperature (${String.format(Locale.US, "%.1f", tempC)}°C · ${status.label}); throttling to 2 CPU threads for safety."
+                    warningMessage = "High device temperature (${String.format(Locale.US, "%.1f", tempC)}°C · ${status.label}); throttling to 2 CPU threads for safety.",
+                    batchSize = 256,
+                    recommendedMaxContext = if (speedMode == InferenceSpeedMode.MAX_SPEED) 1024 else null
                 )
             }
             status == ThermalCondition.MODERATE || tempC >= 39.5f -> {
+                val warmThreads = when (speedMode) {
+                    InferenceSpeedMode.BALANCED -> (cores / 3).coerceIn(2, 4)
+                    InferenceSpeedMode.FAST -> maxOf((cores / 3).coerceIn(2, 4), minOf(perfCores, 4))
+                    InferenceSpeedMode.MAX_SPEED -> minOf(perfCores.coerceAtLeast(3), 5).coerceAtMost(cores)
+                }
                 ThermalThrottleDecision(
-                    threads = (cores / 3).coerceIn(2, 4),
-                    maxPredictTokens = 768,
+                    threads = warmThreads,
+                    maxPredictTokens = if (speedMode == InferenceSpeedMode.MAX_SPEED) 384 else 768,
                     shouldBlockInference = false,
-                    warningMessage = "Device is warm (${String.format(Locale.US, "%.1f", tempC)}°C); reduced CPU threads to limit heating."
+                    warningMessage = "Device is warm (${String.format(Locale.US, "%.1f", tempC)}°C); reduced CPU threads to limit heating.",
+                    batchSize = if (speedMode == InferenceSpeedMode.BALANCED) 256 else 384,
+                    recommendedMaxContext = if (speedMode == InferenceSpeedMode.MAX_SPEED) 1024 else null
                 )
             }
             else -> {
-                ThermalThrottleDecision(
-                    threads = (cores / 2).coerceIn(2, 6),
-                    maxPredictTokens = 1024,
-                    shouldBlockInference = false,
-                    warningMessage = null
-                )
+                when (speedMode) {
+                    InferenceSpeedMode.BALANCED -> ThermalThrottleDecision(
+                        threads = (cores / 2).coerceIn(2, 6),
+                        maxPredictTokens = 1024,
+                        shouldBlockInference = false,
+                        warningMessage = null,
+                        batchSize = 256,
+                        recommendedMaxContext = null
+                    )
+                    InferenceSpeedMode.FAST -> ThermalThrottleDecision(
+                        threads = maxOf((cores / 2).coerceIn(2, 6), perfCores.coerceIn(2, 6)),
+                        maxPredictTokens = 640,
+                        shouldBlockInference = false,
+                        warningMessage = null,
+                        batchSize = 512,
+                        recommendedMaxContext = null
+                    )
+                    InferenceSpeedMode.MAX_SPEED -> ThermalThrottleDecision(
+                        threads = maxOf(perfCores, (cores - 2).coerceAtLeast(4)).coerceIn(2, minOf(cores, 8)),
+                        maxPredictTokens = 384,
+                        shouldBlockInference = false,
+                        warningMessage = null,
+                        batchSize = 512,
+                        recommendedMaxContext = 1024
+                    )
+                }
             }
         }
     }

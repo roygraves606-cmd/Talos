@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.LocalMindApplication
@@ -35,13 +36,16 @@ import com.example.huggingface.ParamSizeFilter
 import com.example.inference.DetectedModelFormat
 import com.example.inference.InferenceRuntimeState
 import com.example.inference.InferenceSamplerSettings
+import com.example.inference.InferenceSpeedMode
 import com.example.inference.ModelHeaderDetector
 import com.example.security.KeystoreCryptoManager
 import com.example.service.LocalInferenceService
+import com.example.ui.theme.RoleplayActionColorPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -92,6 +96,7 @@ data class ChatUiState(
     val topP: Double = 0.95,
     val topK: Int = 40,
     val contextLength: Int = 2048,
+    val speedMode: InferenceSpeedMode = InferenceSpeedMode.FAST,
     val error: String? = null
 )
 
@@ -125,7 +130,9 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         .catch { emit(WorkstationPreferences()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, WorkstationPreferences())
 
-    private val vmExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val vmExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        runCatching { Log.e("LocalMindVM", "Uncaught coroutine failure in WorkstationViewModel", throwable) }
+    }
 
     private val _hardware = MutableStateFlow(app.hardwareDetector.lightweightInitialSnapshot())
     val hardware: StateFlow<DeviceHardwareSnapshot> = _hardware.asStateFlow()
@@ -250,7 +257,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                             temperature = p.defaultTemperature,
                             topP = p.defaultTopP,
                             topK = p.defaultTopK,
-                            contextLength = p.defaultContextLength
+                            contextLength = p.defaultContextLength,
+                            speedMode = p.speedMode
                         )
                     }
                 }
@@ -614,7 +622,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 temperature = _chatUi.value.temperature,
                 topP = _chatUi.value.topP,
                 topK = _chatUi.value.topK,
-                contextLength = _chatUi.value.contextLength
+                contextLength = _chatUi.value.contextLength,
+                speedMode = _chatUi.value.speedMode
             )
             val res = app.inferenceEngine.loadModel(model, settings, preferredBackend)
             res.fold(
@@ -660,7 +669,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     temperature = _chatUi.value.temperature,
                     topP = _chatUi.value.topP,
                     topK = _chatUi.value.topK,
-                    contextLength = _chatUi.value.contextLength
+                    contextLength = _chatUi.value.contextLength,
+                    speedMode = _chatUi.value.speedMode
                 )
             )
         }
@@ -682,7 +692,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     temperature = _chatUi.value.temperature,
                     topP = _chatUi.value.topP,
                     topK = _chatUi.value.topK,
-                    contextLength = _chatUi.value.contextLength
+                    contextLength = _chatUi.value.contextLength,
+                    speedMode = _chatUi.value.speedMode
                 )
             )
         }
@@ -690,6 +701,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     fun updateChatSettings(systemPrompt: String, temperature: Double, topP: Double, topK: Int, contextLength: Int) {
         viewModelScope.launch {
+            val prevCtx = _chatUi.value.contextLength
             _chatUi.update {
                 it.copy(
                     systemPrompt = systemPrompt,
@@ -703,10 +715,23 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 db.conversationDao().updateSystemPrompt(cid, systemPrompt, System.currentTimeMillis())
             }
             app.preferencesRepository.setSamplerConfig(temperature, topP, topK, contextLength)
-            app.inferenceEngine.resetConversation(
-                InferenceSamplerSettings(systemPrompt, temperature, topP, topK, contextLength)
-            )
-            _snackbarMessage.value = "Inference parameters updated."
+            val activeModel = inferenceState.value.activeModel
+            if (prevCtx != contextLength && activeModel != null && inferenceState.value.isReady && !inferenceState.value.isGenerating) {
+                loadModel(activeModel, null)
+                _snackbarMessage.value = "Context updated ($contextLength tokens); reloading model…"
+            } else {
+                app.inferenceEngine.resetConversation(
+                    InferenceSamplerSettings(
+                        systemPrompt = systemPrompt,
+                        temperature = temperature,
+                        topP = topP,
+                        topK = topK,
+                        contextLength = contextLength,
+                        speedMode = _chatUi.value.speedMode
+                    )
+                )
+                _snackbarMessage.value = "Inference parameters updated."
+            }
         }
     }
 
@@ -904,110 +929,211 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     fun sendChatMessage(text: String) {
         val trimmed = text.trim()
-        val cid = _chatUi.value.activeConversationId ?: return
-        if (trimmed.isEmpty() || inferenceState.value.isGenerating) return
+        if (trimmed.isEmpty()) return
+        if (inferenceState.value.isGenerating) {
+            runCatching { Log.w("LocalMindChat", "sendChatMessage rejected: previous generation still active") }
+            _chatUi.update {
+                it.copy(error = "Still generating previous reply — tap Stop before sending another message.")
+            }
+            return
+        }
         if (!inferenceState.value.isReady) {
-            _chatUi.update { it.copy(error = "No local model loaded yet. Tap the model pill above to load one.") }
+            val notReadyMsg = inferenceState.value.lastError ?: if (inferenceState.value.isLoading) {
+                "Model is still loading — wait until loading finishes."
+            } else {
+                "No local model loaded yet. Tap the model pill above to load one."
+            }
+            runCatching { Log.w("LocalMindChat", "sendChatMessage blocked: $notReadyMsg") }
+            _chatUi.update { it.copy(error = notReadyMsg) }
             return
         }
 
         app.inferenceEngine.clearError()
         chatJob?.cancel()
-        chatJob = viewModelScope.launch {
-            val now = System.currentTimeMillis()
-            val priorMessages = db.conversationDao().getMessagesOnce(cid)
-            val conv = db.conversationDao().getById(cid)
-            val characterDraft = conv?.characterId?.let { db.characterDao().getById(it)?.toDraft() }
-            val hiddenCharacterMessages = conv?.characterId?.let { charId ->
-                db.conversationDao().getHiddenCharacterMessages(charId)
-                    .filter { it.conversationId != cid }
-            }.orEmpty()
-            val userName = conv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User"
-            val currentEpoch = inferenceState.value.conversationEpoch
-            val needsHistoryReplay = priorMessages.isNotEmpty() &&
-                (lastLiveChatConvId != cid || lastLiveChatEpoch != currentEpoch)
-
-            db.conversationDao().insertMessage(
-                ChatMessageEntity(conversationId = cid, role = "user", content = trimmed, createdAtMs = now)
-            )
-            if (priorMessages.none { !it.isHidden } && conv?.characterId == null) {
-                db.conversationDao().updateTitleAndTime(cid, trimmed.take(36), now)
-            }
-
-            val promptForModel = buildModelPromptWithHistory(
-                userText = trimmed,
-                characterDraft = characterDraft,
-                userName = userName,
-                priorMessages = priorMessages,
-                hiddenCharacterMessages = hiddenCharacterMessages,
-                needsHistoryReplay = needsHistoryReplay
-            )
-
-            _chatUi.update { it.copy(streamingReply = "", error = null) }
-            val startMs = System.currentTimeMillis()
-            LocalInferenceService.start(app, "LocalMind AI Chat", "Generating local response...")
-            val accumulator = StringBuilder()
+        val startMs = System.currentTimeMillis()
+        val accumulator = StringBuilder()
+        chatJob = viewModelScope.launch(vmExceptionHandler) {
+            var activeCid = _chatUi.value.activeConversationId
             try {
+                val now = System.currentTimeMillis()
+                val resolvedCid = activeCid ?: conversations.value.firstOrNull()?.id ?: withContext(Dispatchers.IO) {
+                    db.conversationDao().insert(
+                        ConversationEntity(
+                            title = trimmed.take(36),
+                            modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
+                            systemPrompt = _chatUi.value.systemPrompt,
+                            createdAtMs = now,
+                            updatedAtMs = now
+                        )
+                    )
+                }.also { createdId ->
+                    _chatUi.update { it.copy(activeConversationId = createdId) }
+                }
+                activeCid = resolvedCid
+
+                val priorMessages = withContext(Dispatchers.IO) {
+                    db.conversationDao().getMessagesOnce(resolvedCid)
+                }
+                val conv = withContext(Dispatchers.IO) {
+                    db.conversationDao().getById(resolvedCid)
+                }
+                val characterDraft = conv?.characterId?.let { charId ->
+                    withContext(Dispatchers.IO) { db.characterDao().getById(charId)?.toDraft() }
+                }
+                val hiddenCharacterMessages = conv?.characterId?.let { charId ->
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().getHiddenCharacterMessages(charId)
+                            .filter { it.conversationId != resolvedCid }
+                    }
+                }.orEmpty()
+                val userName = conv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User"
+                val currentEpoch = inferenceState.value.conversationEpoch
+                val needsHistoryReplay = priorMessages.isNotEmpty() &&
+                    (lastLiveChatConvId != resolvedCid || lastLiveChatEpoch != currentEpoch)
+
+                withContext(Dispatchers.IO) {
+                    db.conversationDao().insertMessage(
+                        ChatMessageEntity(conversationId = resolvedCid, role = "user", content = trimmed, createdAtMs = now)
+                    )
+                    if (priorMessages.none { !it.isHidden } && conv?.characterId == null) {
+                        db.conversationDao().updateTitleAndTime(resolvedCid, trimmed.take(36), now)
+                    }
+                }
+
+                val promptForModel = buildModelPromptWithHistory(
+                    userText = trimmed,
+                    characterDraft = characterDraft,
+                    userName = userName,
+                    priorMessages = priorMessages,
+                    hiddenCharacterMessages = hiddenCharacterMessages,
+                    needsHistoryReplay = needsHistoryReplay
+                )
+                val effectiveSysPrompt = conv?.systemPrompt?.takeIf { it.isNotBlank() } ?: _chatUi.value.systemPrompt
+
+                runCatching {
+                    Log.i(
+                        "LocalMindChat",
+                        "sendChatMessage start | cid=$resolvedCid | char=${characterDraft?.displayName ?: "chat"} | " +
+                            "model=${inferenceState.value.activeModel?.displayName} | backend=${inferenceState.value.activeBackend} | " +
+                            "replay=$needsHistoryReplay | promptChars=${promptForModel.length} | sysChars=${effectiveSysPrompt.length}"
+                    )
+                }
+
+                _chatUi.update { it.copy(streamingReply = "", error = null) }
+                runCatching {
+                    LocalInferenceService.start(app, "LocalMind AI Chat", "Generating local response...")
+                }.onFailure { svcErr ->
+                    runCatching { Log.w("LocalMindChat", "LocalInferenceService.start skipped: ${svcErr.message}") }
+                }
+
                 val settings = InferenceSamplerSettings(
-                    systemPrompt = _chatUi.value.systemPrompt,
+                    systemPrompt = effectiveSysPrompt,
                     temperature = _chatUi.value.temperature,
                     topP = _chatUi.value.topP,
                     topK = _chatUi.value.topK,
-                    contextLength = _chatUi.value.contextLength
+                    contextLength = _chatUi.value.contextLength,
+                    speedMode = _chatUi.value.speedMode
                 )
+                var loggedFirstChunk = false
                 app.inferenceEngine.generateStreaming(promptForModel, settings).collect { chunk ->
+                    if (!loggedFirstChunk && chunk.isNotEmpty()) {
+                        loggedFirstChunk = true
+                        runCatching {
+                            Log.i(
+                                "LocalMindChat",
+                                "sendChatMessage first chunk | cid=$resolvedCid | ttftMs=${System.currentTimeMillis() - startMs}"
+                            )
+                        }
+                    }
                     accumulator.append(chunk)
                     _chatUi.update { it.copy(streamingReply = accumulator.toString()) }
                 }
-                lastLiveChatConvId = cid
+                lastLiveChatConvId = resolvedCid
                 lastLiveChatEpoch = inferenceState.value.conversationEpoch
                 val reply = accumulator.toString().trim()
                 if (reply.isNotEmpty()) {
-                    db.conversationDao().insertMessage(
-                        ChatMessageEntity(
-                            conversationId = cid,
-                            role = "assistant",
-                            content = reply,
-                            tokenCount = reply.split(Regex("\\s+")).size,
-                            inferenceMs = System.currentTimeMillis() - startMs
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().insertMessage(
+                            ChatMessageEntity(
+                                conversationId = resolvedCid,
+                                role = "assistant",
+                                content = reply,
+                                tokenCount = reply.split(Regex("\\s+")).size,
+                                inferenceMs = System.currentTimeMillis() - startMs
+                            )
                         )
-                    )
+                    }
+                    runCatching {
+                        Log.i(
+                            "LocalMindChat",
+                            "sendChatMessage saved reply | cid=$resolvedCid | chars=${reply.length} | elapsedMs=${System.currentTimeMillis() - startMs}"
+                        )
+                    }
                 } else {
-                    _chatUi.update {
-                        it.copy(
-                            error = "Model returned an empty response. Try sending again, lowering context length, or switching models."
+                    val emptyMsg = inferenceState.value.lastError
+                        ?: "Model returned an empty response. Try sending again, lowering context length to 1024, or switching models."
+                    runCatching { Log.w("LocalMindChat", "sendChatMessage empty reply | cid=$resolvedCid | $emptyMsg") }
+                    _chatUi.update { it.copy(error = emptyMsg) }
+                }
+            } catch (tce: TimeoutCancellationException) {
+                val msg = tce.message ?: "Model timed out without responding. Try lowering Context Window to 1024 or shortening the prompt."
+                runCatching { Log.e("LocalMindChat", "sendChatMessage timeout | cid=$activeCid | $msg", tce) }
+                val partial = accumulator.toString().trim()
+                if (partial.isNotEmpty() && activeCid != null) {
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().insertMessage(
+                            ChatMessageEntity(
+                                conversationId = activeCid,
+                                role = "assistant",
+                                content = "$partial\n[Timed out]",
+                                inferenceMs = System.currentTimeMillis() - startMs
+                            )
                         )
                     }
                 }
+                _chatUi.update { it.copy(error = msg) }
             } catch (ce: CancellationException) {
-                val partial = accumulator.toString().trim()
-                if (partial.isNotEmpty()) {
-                    db.conversationDao().insertMessage(
-                        ChatMessageEntity(
-                            conversationId = cid,
-                            role = "assistant",
-                            content = "$partial\n[Stopped]",
-                            inferenceMs = System.currentTimeMillis() - startMs
-                        )
+                runCatching {
+                    Log.i(
+                        "LocalMindChat",
+                        "sendChatMessage cancelled | cid=$activeCid | partialChars=${accumulator.length}"
                     )
+                }
+                val partial = accumulator.toString().trim()
+                if (partial.isNotEmpty() && activeCid != null) {
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().insertMessage(
+                            ChatMessageEntity(
+                                conversationId = activeCid,
+                                role = "assistant",
+                                content = "$partial\n[Stopped]",
+                                inferenceMs = System.currentTimeMillis() - startMs
+                            )
+                        )
+                    }
                 }
                 throw ce
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
+                val errMsg = t.message?.takeIf { it.isNotBlank() }
+                    ?: "Generation failed (${t::class.java.simpleName})."
+                runCatching { Log.e("LocalMindChat", "sendChatMessage failed | cid=$activeCid | $errMsg", t) }
                 val partial = accumulator.toString().trim()
-                if (partial.isNotEmpty()) {
-                    db.conversationDao().insertMessage(
-                        ChatMessageEntity(
-                            conversationId = cid,
-                            role = "assistant",
-                            content = "$partial\n[Stopped: ${e.message}]",
-                            inferenceMs = System.currentTimeMillis() - startMs
+                if (partial.isNotEmpty() && activeCid != null) {
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().insertMessage(
+                            ChatMessageEntity(
+                                conversationId = activeCid,
+                                role = "assistant",
+                                content = "$partial\n[Stopped: $errMsg]",
+                                inferenceMs = System.currentTimeMillis() - startMs
+                            )
                         )
-                    )
+                    }
                 }
-                _chatUi.update { it.copy(error = e.message ?: "Generation failed.") }
+                _chatUi.update { it.copy(error = errMsg) }
             } finally {
                 _chatUi.update { it.copy(streamingReply = "") }
-                LocalInferenceService.stop(app)
+                runCatching { LocalInferenceService.stop(app) }
             }
         }
     }
@@ -1015,11 +1141,12 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     fun stopChatGeneration() {
         app.inferenceEngine.stopGeneration()
         chatJob?.cancel()
-        LocalInferenceService.stop(app)
+        runCatching { LocalInferenceService.stop(app) }
     }
 
     fun clearChatError() {
         _chatUi.update { it.copy(error = null) }
+        app.inferenceEngine.clearError()
     }
 
     // ---- Roleplay Characters & Studio ----
@@ -1329,7 +1456,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     temperature = _chatUi.value.temperature,
                     topP = _chatUi.value.topP,
                     topK = _chatUi.value.topK,
-                    contextLength = _chatUi.value.contextLength
+                    contextLength = _chatUi.value.contextLength,
+                    speedMode = _chatUi.value.speedMode
                 )
                 val loadRes = app.inferenceEngine.loadModel(candidate, settings, null)
                 if (loadRes.isFailure) {
@@ -1428,7 +1556,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 temperature = _chatUi.value.temperature,
                 topP = _chatUi.value.topP,
                 topK = _chatUi.value.topK,
-                contextLength = _chatUi.value.contextLength
+                contextLength = _chatUi.value.contextLength,
+                speedMode = _chatUi.value.speedMode
             )
             app.inferenceEngine.resetConversation(
                 settings = samplerSettings,
@@ -1643,6 +1772,29 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     fun updateFileDeleteConfirmation(requireDeleteConfirm: Boolean) {
         viewModelScope.launch {
             app.preferencesRepository.setRequireFileDeleteConfirmation(requireDeleteConfirm)
+        }
+    }
+
+    fun setRoleplayActionColor(preset: RoleplayActionColorPreset) {
+        viewModelScope.launch {
+            app.preferencesRepository.setRoleplayActionColor(preset)
+        }
+    }
+
+    fun setSpeedMode(mode: InferenceSpeedMode) {
+        viewModelScope.launch {
+            val prev = _chatUi.value.speedMode
+            _chatUi.update { it.copy(speedMode = mode) }
+            app.preferencesRepository.setSpeedMode(mode)
+            val activeModel = inferenceState.value.activeModel
+            if (prev != mode && activeModel != null && inferenceState.value.isReady && !inferenceState.value.isGenerating) {
+                loadModel(activeModel, null)
+                _snackbarMessage.value = "Speed mode set to ${mode.label}; reloading model to apply tuning…"
+            } else if (prev != mode && inferenceState.value.isGenerating) {
+                _snackbarMessage.value = "Speed mode set to ${mode.label} (reload model after reply finishes to apply thread/batch changes)."
+            } else {
+                _snackbarMessage.value = "Speed mode: ${mode.label}"
+            }
         }
     }
 

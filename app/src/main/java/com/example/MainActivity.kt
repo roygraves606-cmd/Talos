@@ -174,7 +174,11 @@ class MainActivity : ComponentActivity() {
                 onDispose {}
             }
 
-            LocalMindTheme(darkTheme = darkTheme, dynamicColor = false) {
+            LocalMindTheme(
+                darkTheme = darkTheme,
+                dynamicColor = false,
+                roleplayActionColorPreset = prefs.roleplayActionColor
+            ) {
                 WorkstationRoot(viewModel = viewModel)
             }
         }
@@ -493,7 +497,11 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onSendMessage = viewModel::sendChatMessage,
                                 onStopGeneration = viewModel::stopChatGeneration,
                                 onDismissError = viewModel::clearChatError,
-                                onGoToModels = { navigateTo(ModelsRoute) }
+                                onGoToModels = { navigateTo(ModelsRoute) },
+                                roleplayActionColorPreset = prefs.roleplayActionColor,
+                                onSelectRoleplayActionColor = viewModel::setRoleplayActionColor,
+                                speedMode = chatUi.speedMode,
+                                onSelectSpeedMode = viewModel::setSpeedMode
                             )
                         }
                         composable<CharactersRoute> {
@@ -591,7 +599,8 @@ fun WorkstationRoot(viewModel: WorkstationViewModel) {
                                 onSetTheme = viewModel::setThemeMode,
                                 onSetOfflineMode = viewModel::setOfflineMode,
                                 onSaveHfToken = viewModel::saveHuggingFaceToken,
-                                onUpdateFileDeleteConfirmation = viewModel::updateFileDeleteConfirmation
+                                onUpdateFileDeleteConfirmation = viewModel::updateFileDeleteConfirmation,
+                                onSetSpeedMode = viewModel::setSpeedMode
                             )
                         }
                     }

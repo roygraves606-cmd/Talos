@@ -261,7 +261,7 @@ class LlamaCppRunner internal constructor(
                 )
             }
 
-            val thermal = ThermalThrottlePolicy.evaluate(hardware)
+            val thermal = ThermalThrottlePolicy.evaluate(hardware, settings.speedMode)
             if (thermal.shouldBlockInference) {
                 return Result.failure(
                     IllegalStateException(thermal.warningMessage ?: "Device is overheating; model load paused.")
@@ -271,14 +271,18 @@ class LlamaCppRunner internal constructor(
             unload()
             val threads = thermal.threads
             lastThreads = threads
-            val requestedCtx = settings.contextLength.coerceIn(512, 4096)
+            val cappedRequestedCtx = thermal.recommendedMaxContext?.let { minOf(settings.contextLength, it) }
+                ?: settings.contextLength
+            val requestedCtx = cappedRequestedCtx.coerceIn(512, 4096)
             val fileUri = Uri.fromFile(file).toString()
 
             val attempts = buildLoadAttempts(
                 requestedCtx = requestedCtx,
                 requestedThreads = threads,
                 fileSizeBytes = file.length(),
-                hardware = hardware
+                hardware = hardware,
+                requestedBatch = thermal.batchSize,
+                speedMode = settings.speedMode
             )
 
             val activeFactory = factoryWithDiag ?: sessionFactory
@@ -289,7 +293,7 @@ class LlamaCppRunner internal constructor(
 
             for (attempt in attempts) {
                 recordDiagnostic(
-                    "Attempting GGUF load | file=${file.name} | size=${file.length()} bytes | expected=$expectedFileSizeBytes | n_ctx=${attempt.nCtx} | n_gpu_layers=${attempt.nGpuLayers} | mmap=${attempt.useMmap} | batch=${attempt.nBatch} | threads=${attempt.nThreads}"
+                    "Attempting GGUF load | file=${file.name} | size=${file.length()} bytes | expected=$expectedFileSizeBytes | speed=${settings.speedMode} | n_ctx=${attempt.nCtx} | n_gpu_layers=${attempt.nGpuLayers} | mmap=${attempt.useMmap} | batch=${attempt.nBatch} | threads=${attempt.nThreads}"
                 )
                 try {
                     val session = activeFactory.openSession(
@@ -381,7 +385,7 @@ class LlamaCppRunner internal constructor(
 
     fun applySamplerSettings(settings: InferenceSamplerSettings, hardware: DeviceHardwareSnapshot) {
         currentSettings = settings
-        lastThreads = ThermalThrottlePolicy.evaluate(hardware).threads
+        lastThreads = ThermalThrottlePolicy.evaluate(hardware, settings.speedMode).threads
     }
 
     override fun streamChat(
@@ -395,7 +399,7 @@ class LlamaCppRunner internal constructor(
         if (session == null || activeContextId == null || loadedFilePath == null) {
             throw IllegalStateException("No llama.cpp GGUF model is loaded.")
         }
-        val thermal = ThermalThrottlePolicy.evaluate(hardware)
+        val thermal = ThermalThrottlePolicy.evaluate(hardware, settings.speedMode)
         if (thermal.shouldBlockInference) {
             throw IllegalStateException(thermal.warningMessage ?: "Device is overheating; generation paused.")
         }
@@ -404,6 +408,8 @@ class LlamaCppRunner internal constructor(
         val formattedPrompt = formatPrompt(session, settings.systemPrompt, chatHistory, prompt)
         val responseBuilder = StringBuilder()
         val memoryAborted = AtomicBoolean(false)
+        val firstTokenRecorded = AtomicBoolean(false)
+        val startMs = System.currentTimeMillis()
         cancelRequested.set(false)
         activeGenerating.set(true)
 
@@ -414,6 +420,11 @@ class LlamaCppRunner internal constructor(
                 memoryAborted.set(true)
                 cancelGeneration()
             } else if (token.isNotEmpty()) {
+                if (firstTokenRecorded.compareAndSet(false, true)) {
+                    recordDiagnostic(
+                        "streamChat first token | elapsedMs=${System.currentTimeMillis() - startMs} | sampleLen=${token.length}"
+                    )
+                }
                 responseBuilder.append(token)
                 onDelta(token)
             }
@@ -422,7 +433,17 @@ class LlamaCppRunner internal constructor(
         session.setTokenCallback(callback)
 
         val safeTemp = ThermalThrottlePolicy.sanitizeSamplingTemperature(settings.temperature)
+        val nPredict = thermal.maxPredictTokens.coerceAtMost(maxPredictForContext(effectiveContextLength))
+        val effectiveTopK = if (settings.speedMode == InferenceSpeedMode.MAX_SPEED) {
+            settings.topK.coerceIn(1, 24)
+        } else {
+            settings.topK.coerceIn(1, 100)
+        }
+        val penaltyWindow = if (settings.speedMode == InferenceSpeedMode.BALANCED) 64 else 32
         val stopTokens = ChatPromptFormatter.stopTokensFor(loadedArchitectureHint)
+        recordDiagnostic(
+            "streamChat start | promptChars=${formattedPrompt.length} | speed=${settings.speedMode} | nCtx=$effectiveContextLength | nPredict=$nPredict | threads=$lastThreads | temp=$safeTemp | stops=${stopTokens.size}"
+        )
 
         try {
             val result = session.completion(
@@ -430,9 +451,10 @@ class LlamaCppRunner internal constructor(
                     "prompt" to formattedPrompt,
                     "temperature" to safeTemp,
                     "top_p" to settings.topP.coerceIn(0.05, 1.0),
-                    "top_k" to settings.topK.coerceIn(1, 100),
-                    "n_predict" to thermal.maxPredictTokens.coerceAtMost(maxPredictForContext(effectiveContextLength)),
+                    "top_k" to effectiveTopK,
+                    "n_predict" to nPredict,
                     "n_threads" to lastThreads,
+                    "penalty_last_n" to penaltyWindow,
                     "penalty_repeat" to 1.1,
                     "emit_partial_completion" to true,
                     "stop" to stopTokens
@@ -443,14 +465,24 @@ class LlamaCppRunner internal constructor(
             }
             val resultErr = result["error"] as? String
             if (!resultErr.isNullOrBlank()) {
+                recordDiagnostic("streamChat native error | error=$resultErr", true)
                 throw IllegalStateException(resultErr)
             }
             if (responseBuilder.isEmpty()) {
                 val fallbackText = extractCompletionText(result)
                 if (fallbackText.isNotEmpty()) {
+                    recordDiagnostic("streamChat fallback result text used | len=${fallbackText.length}")
                     responseBuilder.append(fallbackText)
                     onDelta(fallbackText)
                 }
+            }
+            recordDiagnostic(
+                "streamChat done | elapsedMs=${System.currentTimeMillis() - startMs} | outChars=${responseBuilder.length} | resultKeys=${result.keys} | predicted=${result["tokens_predicted"]} | stoppedEos=${result["stopped_eos"]} | stoppedLimit=${result["stopped_limit"]} | truncated=${result["truncated"]}"
+            )
+            if (responseBuilder.isEmpty() && !cancelRequested.get()) {
+                val summary = "llama.cpp returned 0 tokens (n_ctx=$effectiveContextLength, promptChars=${formattedPrompt.length}, tokens_predicted=${result["tokens_predicted"]}, stopped_eos=${result["stopped_eos"]}, stopped_limit=${result["stopped_limit"]}, truncated=${result["truncated"]})."
+                recordDiagnostic(summary, true)
+                throw IllegalStateException(summary)
             }
             val parsed = ThinkTagParser.parse(responseBuilder.toString())
             val historyReply = parsed.visibleText.ifBlank { parsed.thinkingText }
@@ -461,8 +493,12 @@ class LlamaCppRunner internal constructor(
                 }
             }
         } catch (ce: CancellationException) {
+            recordDiagnostic("streamChat cancelled | elapsedMs=${System.currentTimeMillis() - startMs} | outChars=${responseBuilder.length}")
             cancelGeneration()
             throw ce
+        } catch (t: Throwable) {
+            recordDiagnostic("streamChat failed | elapsedMs=${System.currentTimeMillis() - startMs} | error=${t::class.java.simpleName}: ${t.message}", true)
+            throw t
         } finally {
             tokenSink.set(null)
             activeGenerating.set(false)
@@ -509,7 +545,11 @@ class LlamaCppRunner internal constructor(
         session.setTokenCallback(callback)
 
         val safeTemp = ThermalThrottlePolicy.sanitizeSamplingTemperature(temperature)
+        val nPredict = thermal.maxPredictTokens.coerceAtMost(maxPredictForContext(effectiveContextLength))
         val stopTokens = ChatPromptFormatter.stopTokensFor(loadedArchitectureHint)
+        recordDiagnostic(
+            "generateBlocking start | promptChars=${formattedPrompt.length} | nCtx=$effectiveContextLength | nPredict=$nPredict | threads=$lastThreads"
+        )
 
         return try {
             val result = session.completion(
@@ -518,7 +558,7 @@ class LlamaCppRunner internal constructor(
                     "temperature" to safeTemp,
                     "top_p" to topP.coerceIn(0.05, 1.0),
                     "top_k" to topK.coerceIn(1, 100),
-                    "n_predict" to thermal.maxPredictTokens.coerceAtMost(maxPredictForContext(effectiveContextLength)),
+                    "n_predict" to nPredict,
                     "n_threads" to lastThreads,
                     "penalty_repeat" to 1.1,
                     "emit_partial_completion" to true,
@@ -530,14 +570,22 @@ class LlamaCppRunner internal constructor(
             }
             val resultErr = result["error"] as? String
             if (!resultErr.isNullOrBlank()) {
+                recordDiagnostic("generateBlocking native error | error=$resultErr", true)
                 return Result.failure(IllegalStateException(resultErr))
             }
             val finalOutput = if (sb.isNotEmpty()) sb.toString() else extractCompletionText(result)
+            recordDiagnostic("generateBlocking done | outChars=${finalOutput.length} | resultKeys=${result.keys}")
+            if (finalOutput.isBlank()) {
+                val msg = "llama.cpp returned empty output (tokens_predicted=${result["tokens_predicted"]}, stopped_eos=${result["stopped_eos"]})."
+                recordDiagnostic(msg, true)
+                return Result.failure(IllegalStateException(msg))
+            }
             Result.success(finalOutput)
         } catch (ce: CancellationException) {
             cancelGeneration()
             throw ce
         } catch (t: Throwable) {
+            recordDiagnostic("generateBlocking threw | error=${t::class.java.simpleName}: ${t.message}", true)
             Result.failure(t)
         } finally {
             tokenSink.set(null)
@@ -593,11 +641,22 @@ class LlamaCppRunner internal constructor(
 
         val templated = runCatching {
             session.getFormattedChat(messages, "")
+        }.onFailure { err ->
+            recordDiagnostic("getFormattedChat threw, falling back to ChatPromptFormatter: ${err.message}")
         }.getOrNull()
 
-        // Only trust model's embedded template if it produced a valid non-empty prompt containing the user text
-        if (!templated.isNullOrBlank() && templated.contains(trimmedUser.take(40))) {
-            return templated
+        // Trust model's embedded template only if it contains the user turn AND appends an assistant generation turn suffix
+        val trimmedTemplated = templated?.trimEnd().orEmpty()
+        val hasValidAssistantCue = templated != null &&
+            templated.isNotBlank() &&
+            templated.contains(trimmedUser.take(40)) &&
+            templated.length > trimmedUser.length + 6 &&
+            !trimmedTemplated.endsWith(trimmedUser)
+        if (hasValidAssistantCue) {
+            return templated!!
+        }
+        if (templated != null) {
+            recordDiagnostic("Native chat template rejected (len=${templated.length}), using ChatPromptFormatter for '$loadedArchitectureHint'")
         }
 
         return ChatPromptFormatter.format(
@@ -612,7 +671,9 @@ class LlamaCppRunner internal constructor(
     private fun extractCompletionText(result: Map<String, Any>): String {
         val text = (result["text"] as? String).orEmpty()
         if (text.isNotEmpty()) return text
-        return (result["content"] as? String).orEmpty()
+        val content = (result["content"] as? String).orEmpty()
+        if (content.isNotEmpty()) return content
+        return (result["response"] as? String).orEmpty()
     }
 
     private fun maxPredictForContext(nCtx: Int): Int {
@@ -696,7 +757,9 @@ class LlamaCppRunner internal constructor(
             requestedCtx: Int,
             requestedThreads: Int,
             fileSizeBytes: Long,
-            hardware: DeviceHardwareSnapshot
+            hardware: DeviceHardwareSnapshot,
+            requestedBatch: Int = DEFAULT_MOBILE_BATCH,
+            speedMode: InferenceSpeedMode = InferenceSpeedMode.BALANCED
         ): List<GgufLoadAttempt> {
             val ctx = requestedCtx.coerceIn(512, 4096)
             val allowNoMmap = hardware.totalPhysicalRamBytes <= 0L ||
@@ -705,27 +768,40 @@ class LlamaCppRunner internal constructor(
 
             val candidates = mutableListOf<GgufLoadAttempt>()
             fun addCtxPair(targetCtx: Int) {
-                val batch = minOf(DEFAULT_MOBILE_BATCH, targetCtx)
+                val primaryBatch = minOf(requestedBatch.coerceIn(128, 512), targetCtx)
+                val safeBatch = minOf(DEFAULT_MOBILE_BATCH, targetCtx)
                 candidates += GgufLoadAttempt(
                     nCtx = targetCtx,
                     useMmap = true,
-                    nBatch = batch,
+                    nBatch = primaryBatch,
                     nThreads = requestedThreads,
                     nGpuLayers = 0
                 )
+                if (primaryBatch > safeBatch) {
+                    candidates += GgufLoadAttempt(
+                        nCtx = targetCtx,
+                        useMmap = true,
+                        nBatch = safeBatch,
+                        nThreads = requestedThreads,
+                        nGpuLayers = 0
+                    )
+                }
                 if (allowNoMmap) {
                     candidates += GgufLoadAttempt(
                         nCtx = targetCtx,
                         useMmap = false,
-                        nBatch = batch,
+                        nBatch = safeBatch,
                         nThreads = requestedThreads,
                         nGpuLayers = 0
                     )
                 }
             }
 
-            if (fileSizeBytes >= LARGE_GGUF_SAFE_CTX_THRESHOLD_BYTES || ctx <= 1024) {
-                // Large GGUFs (e.g. 2.6 GB wilfred-4b-Q4_K_M) start strictly with n_ctx=1024, n_gpu_layers=0
+            if (speedMode == InferenceSpeedMode.MAX_SPEED ||
+                fileSizeBytes >= LARGE_GGUF_SAFE_CTX_THRESHOLD_BYTES ||
+                ctx <= 1024
+            ) {
+                // Large 3B+ GGUFs & Max Speed mode cap context at <=1024 to fit ~4.5 GB free RAM with faster KV attention
                 addCtxPair(minOf(ctx, 1024))
                 if (ctx > 512) addCtxPair(512)
             } else {

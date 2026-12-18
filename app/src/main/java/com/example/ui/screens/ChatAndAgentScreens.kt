@@ -104,10 +104,15 @@ import com.example.data.local.DownloadedModelEntity
 import com.example.hardware.InferenceBackendCapability
 import com.example.hardware.ModelCompatibilityManager
 import com.example.inference.InferenceRuntimeState
+import com.example.inference.InferenceSpeedMode
 import com.example.inference.ThinkTagParser
 import com.example.ui.ChatUiState
+import com.example.ui.components.RoleplayTextFormatter
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusDotPill
+import com.example.ui.theme.LocalRoleplayActionColor
+import com.example.ui.theme.LocalRoleplayDarkTheme
+import com.example.ui.theme.RoleplayActionColorPreset
 import java.io.File
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -138,9 +143,15 @@ fun AiChatScreen(
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
     onDismissError: () -> Unit,
-    onGoToModels: () -> Unit
+    onGoToModels: () -> Unit,
+    roleplayActionColorPreset: RoleplayActionColorPreset = RoleplayActionColorPreset.AMBER,
+    onSelectRoleplayActionColor: (RoleplayActionColorPreset) -> Unit = {},
+    speedMode: InferenceSpeedMode = InferenceSpeedMode.FAST,
+    onSelectSpeedMode: (InferenceSpeedMode) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val actionColor = LocalRoleplayActionColor.current
+    val isDarkTheme = LocalRoleplayDarkTheme.current
     var input by remember { mutableStateOf("") }
     var showSamplerDialog by remember { mutableStateOf(false) }
     var showModelSwitcher by remember { mutableStateOf(false) }
@@ -221,10 +232,16 @@ fun AiChatScreen(
                 ) {
                     Icon(Icons.Default.History, contentDescription = "History & Clear")
                 }
-                IconButton(onClick = { showSamplerDialog = true }) {
+                IconButton(
+                    onClick = { showSamplerDialog = true },
+                    modifier = Modifier.testTag("chat_settings_btn")
+                ) {
                     Icon(Icons.Default.Tune, contentDescription = "Inference Settings")
                 }
-                IconButton(onClick = onNewConversation) {
+                IconButton(
+                    onClick = onNewConversation,
+                    modifier = Modifier.testTag("chat_new_thread_btn")
+                ) {
                     Icon(Icons.Default.Add, contentDescription = "New Conversation")
                 }
             }
@@ -528,12 +545,28 @@ fun AiChatScreen(
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                     modifier = Modifier.widthIn(max = 310.dp)
                                 ) {
-                                    Text(
-                                        text = msg.content,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
-                                    )
+                                    if (activeCharacter != null) {
+                                        val formattedUser = remember(msg.id, msg.content, actionColor) {
+                                            RoleplayTextFormatter.format(
+                                                text = msg.content,
+                                                actionColor = actionColor,
+                                                allowUnclosedStreamingSpan = false
+                                            )
+                                        }
+                                        Text(
+                                            text = formattedUser,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
+                                        )
+                                    } else {
+                                        Text(
+                                            text = msg.content,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -577,14 +610,13 @@ fun AiChatScreen(
                                         onClick = {
                                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                             cb?.setPrimaryClip(ClipData.newPlainText("Assistant Reply", msg.content))
-                                        },
-                                        modifier = Modifier.size(32.dp)
+                                        }
                                     ) {
                                         Icon(
                                             Icons.Default.ContentCopy,
                                             contentDescription = "Copy response",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(14.dp)
+                                            modifier = Modifier.size(16.dp)
                                         )
                                     }
                                 }
@@ -620,11 +652,27 @@ fun AiChatScreen(
                                         }
                                     }
                                 }
-                                Text(
-                                    text = parsedMsg.visibleText.ifBlank { parsedMsg.thinkingText.orEmpty() },
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                                val displayRaw = parsedMsg.visibleText.ifBlank { parsedMsg.thinkingText.orEmpty() }
+                                if (activeCharacter != null) {
+                                    val formattedReply = remember(msg.id, displayRaw, actionColor) {
+                                        RoleplayTextFormatter.format(
+                                            text = displayRaw,
+                                            actionColor = actionColor,
+                                            allowUnclosedStreamingSpan = false
+                                        )
+                                    }
+                                    Text(
+                                        text = formattedReply,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                } else {
+                                    Text(
+                                        text = displayRaw,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                                 if (msg.inferenceMs > 0L) {
                                     Text(
                                         text = "${msg.tokenCount} words · ${msg.inferenceMs} ms",
@@ -647,20 +695,19 @@ fun AiChatScreen(
                                         ) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                modifier = Modifier.padding(horizontal = 4.dp)
                                             ) {
                                                 IconButton(
                                                     onClick = {
                                                         val prev = if (altGreetingIdx <= 0) totalGreetings - 1 else altGreetingIdx - 1
                                                         altGreetingIdx = prev
                                                         onCycleAlternateFirstMessage(prev)
-                                                    },
-                                                    modifier = Modifier.size(28.dp)
+                                                    }
                                                 ) {
                                                     Icon(
                                                         Icons.AutoMirrored.Filled.KeyboardArrowLeft,
                                                         contentDescription = "Previous greeting",
-                                                        modifier = Modifier.size(16.dp)
+                                                        modifier = Modifier.size(18.dp)
                                                     )
                                                 }
                                                 Text(
@@ -673,13 +720,12 @@ fun AiChatScreen(
                                                         val next = (altGreetingIdx + 1) % totalGreetings
                                                         altGreetingIdx = next
                                                         onCycleAlternateFirstMessage(next)
-                                                    },
-                                                    modifier = Modifier.size(28.dp)
+                                                    }
                                                 ) {
                                                     Icon(
                                                         Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                                         contentDescription = "Next greeting",
-                                                        modifier = Modifier.size(16.dp)
+                                                        modifier = Modifier.size(18.dp)
                                                     )
                                                 }
                                             }
@@ -734,11 +780,26 @@ fun AiChatScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     } else if (parsedStream.visibleText.isNotEmpty()) {
-                                        Text(
-                                            text = parsedStream.visibleText,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
+                                        if (activeCharacter != null) {
+                                            val formattedStream = remember(parsedStream.visibleText, actionColor) {
+                                                RoleplayTextFormatter.format(
+                                                    text = parsedStream.visibleText,
+                                                    actionColor = actionColor,
+                                                    allowUnclosedStreamingSpan = true
+                                                )
+                                            }
+                                            Text(
+                                                text = formattedStream,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        } else {
+                                            Text(
+                                                text = parsedStream.visibleText,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -748,13 +809,14 @@ fun AiChatScreen(
             }
         }
 
-        // Dismissible Monochrome Error Banner
+        val visibleChatError = chatState.error ?: inferenceState.lastError
+        // Dismissible Error Banner (surfaces both ChatUi errors and Engine runtime errors)
         AnimatedVisibility(
-            visible = chatState.error != null,
+            visible = visibleChatError != null,
             enter = fadeIn(tween(200)) + expandVertically(tween(200)),
             exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
         ) {
-            chatState.error?.let { err ->
+            visibleChatError?.let { err ->
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = RoundedCornerShape(14.dp),
@@ -762,6 +824,7 @@ fun AiChatScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 8.dp)
+                        .testTag("chat_error_banner")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -778,11 +841,14 @@ fun AiChatScreen(
                             text = err,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 3,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = onDismissError) {
+                        TextButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.testTag("dismiss_chat_error_btn")
+                        ) {
                             Text("Dismiss")
                         }
                     }
@@ -831,8 +897,8 @@ fun AiChatScreen(
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier
-                            .padding(bottom = 4.dp)
-                            .size(44.dp)
+                            .padding(bottom = 2.dp)
+                            .size(48.dp)
                             .testTag("chat_stop_btn")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -856,8 +922,8 @@ fun AiChatScreen(
                         shape = CircleShape,
                         color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier
-                            .padding(bottom = 4.dp)
-                            .size(44.dp)
+                            .padding(bottom = 2.dp)
+                            .size(48.dp)
                             .testTag("chat_send_btn")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -887,7 +953,10 @@ fun AiChatScreen(
             onDismissRequest = { showSamplerDialog = false },
             title = { Text("Inference Controls") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     if (activeCharacter != null) {
                         OutlinedTextField(
                             value = userPersona,
@@ -896,6 +965,32 @@ fun AiChatScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Text(
+                            text = "Action Highlight Color (*action* / **action**)",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            RoleplayActionColorPreset.entries.forEach { preset ->
+                                val swatch = preset.colorForTheme(isDarkTheme)
+                                FilterChip(
+                                    selected = roleplayActionColorPreset == preset,
+                                    onClick = { onSelectRoleplayActionColor(preset) },
+                                    leadingIcon = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(swatch)
+                                        )
+                                    },
+                                    label = { Text(preset.label) },
+                                    modifier = Modifier.testTag("action_color_chip_${preset.name.lowercase()}")
+                                )
+                            }
+                        }
                     }
                     OutlinedTextField(
                         value = sysPrompt,
@@ -904,6 +999,33 @@ fun AiChatScreen(
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Text("Speed Profile (applies P-cores, 512 batch & context cap)", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        InferenceSpeedMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = speedMode == mode,
+                                onClick = { onSelectSpeedMode(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier.testTag("speed_mode_chip_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "${speedMode.summary} For 3B models in ~4.5 GB RAM, use Fast or Max Speed with 1024 context and Q4_K_M / Q4_0 / Q3_K_M weights.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
                     Text("Temperature: ${String.format("%.2f", temp)}", style = MaterialTheme.typography.labelMedium)
                     Slider(value = temp.toFloat(), onValueChange = { temp = it.toDouble() }, valueRange = 0f..1.5f)
                     Text("Top-P: ${String.format("%.2f", topP)}", style = MaterialTheme.typography.labelMedium)

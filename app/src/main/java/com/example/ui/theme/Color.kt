@@ -22,3 +22,30 @@ val LightHairline = Color(0xFFE4E4E7)
 val ObsidianInk = Color(0xFF09090B)
 val LightTextSecondary = Color(0xFF52525B)
 val LightTextTertiary = Color(0xFF71717A)
+
+// Roleplay *action* / **action** Highlight Tokens
+val ActionAmberDark = Color(0xFFFBBF24)
+val ActionAmberLight = Color(0xFFB45309)
+val ActionCyanDark = Color(0xFF38BDF8)
+val ActionCyanLight = Color(0xFF0369A1)
+val ActionVioletDark = Color(0xFFC084FC)
+val ActionVioletLight = Color(0xFF7E22CE)
+val ActionRoseDark = Color(0xFFFB7185)
+val ActionRoseLight = Color(0xFFBE123C)
+val ActionEmeraldDark = Color(0xFF34D399)
+val ActionEmeraldLight = Color(0xFF047857)
+
+enum class RoleplayActionColorPreset(
+    val label: String,
+    val darkColor: Color,
+    val lightColor: Color
+) {
+    AMBER("Amber", ActionAmberDark, ActionAmberLight),
+    CYAN("Cyan", ActionCyanDark, ActionCyanLight),
+    VIOLET("Violet", ActionVioletDark, ActionVioletLight),
+    ROSE("Rose", ActionRoseDark, ActionRoseLight),
+    EMERALD("Emerald", ActionEmeraldDark, ActionEmeraldLight);
+
+    fun colorForTheme(darkTheme: Boolean): Color = if (darkTheme) darkColor else lightColor
+}
+
