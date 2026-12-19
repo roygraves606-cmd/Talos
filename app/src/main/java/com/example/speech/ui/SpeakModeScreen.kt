@@ -384,7 +384,7 @@ fun SpeakModeScreen(
     // Reactive visual animations
     val smoothMicLevel by animateFloatAsState(
         targetValue = if (phase == VoiceTurnPhase.LISTENING) micLevel else 0f,
-        animationSpec = spring(stiffness = 380f),
+        animationSpec = spring(stiffness = 210f, dampingRatio = 0.85f),
         label = "speak_mic_rms"
     )
     val infinite = rememberInfiniteTransition(label = "voice_globe_anim")
@@ -410,19 +410,10 @@ fun SpeakModeScreen(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(1400, easing = LinearEasing),
+            animation = tween(1500, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "globe_wave_phase"
-    )
-    val shakePhase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(280, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "globe_shake_phase"
     )
 
     val activeChar = resolvedCharacter
@@ -576,7 +567,6 @@ fun SpeakModeScreen(
                             pulseProgress = pulseProgress,
                             orbitAngle = orbitAngle,
                             wavePhase = wavePhase,
-                            shakePhase = shakePhase,
                             drawInnerGlobe = !isCharacterCall,
                             primaryColor = primaryAccent,
                             secondaryColor = colorScheme.onSurfaceVariant,
@@ -856,7 +846,6 @@ private fun ReactiveVoiceGlobe(
     pulseProgress: Float,
     orbitAngle: Float,
     wavePhase: Float,
-    shakePhase: Float,
     drawInnerGlobe: Boolean,
     primaryColor: Color,
     secondaryColor: Color,
@@ -864,20 +853,10 @@ private fun ReactiveVoiceGlobe(
     backgroundColor: Color
 ) {
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val baseCx = size.width / 2f
-        val baseCy = size.height / 2f
+        // Keep the globe centered and calm—never earthquake-shake
+        val cx = size.width / 2f
+        val cy = size.height / 2f
         val maxR = size.minDimension / 2f
-
-        // Tactile globe shake driven by live user mic volume while listening
-        val shakeAmplitudePx = if (phase == VoiceTurnPhase.LISTENING) {
-            (micLevel * 11.dp.toPx()).coerceIn(0f, 11.dp.toPx())
-        } else {
-            0f
-        }
-        val shakeOffsetX = sin(shakePhase * 2.0) * shakeAmplitudePx + cos(shakePhase * 3.0) * (shakeAmplitudePx * 0.45f)
-        val shakeOffsetY = cos(shakePhase * 2.0) * (shakeAmplitudePx * 0.75f) + sin(shakePhase * 5.0) * (shakeAmplitudePx * 0.3f)
-        val cx = baseCx + shakeOffsetX.toFloat()
-        val cy = baseCy + shakeOffsetY.toFloat()
 
         val ringTint = when (phase) {
             VoiceTurnPhase.LISTENING,
@@ -887,13 +866,30 @@ private fun ReactiveVoiceGlobe(
         }
 
         val activeScale = when (phase) {
-            VoiceTurnPhase.LISTENING -> 0.70f + micLevel * 0.24f + pulseProgress * 0.04f
+            VoiceTurnPhase.LISTENING -> 0.68f + micLevel * 0.14f + pulseProgress * 0.03f
             VoiceTurnPhase.SPEAKING -> 0.74f + pulseProgress * 0.16f
             VoiceTurnPhase.THINKING -> 0.68f + pulseProgress * 0.07f
             else -> 0.64f
         }
 
-        // Expanding outer wave ripples when AI is speaking
+        // Hearing mode: smooth inward-drawing sound ripples (sound entering the AI)
+        if (phase == VoiceTurnPhase.LISTENING) {
+            val inward1 = (wavePhase / (2f * PI.toFloat())) % 1f
+            val inward2 = (inward1 + 0.5f) % 1f
+            val hearingStrength = 0.28f + micLevel * 0.72f
+            listOf(inward1, inward2).forEach { p ->
+                val radiusScale = 0.92f - p * 0.44f
+                val fadeAlpha = kotlin.math.sin(p * PI.toFloat()) * (0.14f + 0.30f * hearingStrength)
+                drawCircle(
+                    color = ringTint.copy(alpha = fadeAlpha),
+                    radius = maxR * radiusScale,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = (1.4f + micLevel * 1.4f).dp.toPx())
+                )
+            }
+        }
+
+        // Speaking mode: expanding outer wave ripples radiating from the AI
         if (phase == VoiceTurnPhase.SPEAKING) {
             val rippleProgress1 = (wavePhase / (2f * PI.toFloat())) % 1f
             val rippleProgress2 = (rippleProgress1 + 0.5f) % 1f
@@ -919,7 +915,7 @@ private fun ReactiveVoiceGlobe(
             ),
             radius = maxR * activeScale,
             center = Offset(cx, cy),
-            style = Stroke(width = if (phase == VoiceTurnPhase.LISTENING) (2.2f + micLevel * 1.8f).dp.toPx() else 2.2.dp.toPx())
+            style = Stroke(width = if (phase == VoiceTurnPhase.LISTENING) (2.0f + micLevel * 1.2f).dp.toPx() else 2.2.dp.toPx())
         )
 
         // Secondary harmonic orbit ring
@@ -938,7 +934,7 @@ private fun ReactiveVoiceGlobe(
         if (drawInnerGlobe) {
             val globeRadius = maxR * when (phase) {
                 VoiceTurnPhase.SPEAKING -> 0.46f + pulseProgress * 0.03f
-                VoiceTurnPhase.LISTENING -> 0.45f + micLevel * 0.05f
+                VoiceTurnPhase.LISTENING -> 0.45f + micLevel * 0.035f
                 else -> 0.44f
             }
 
@@ -946,7 +942,7 @@ private fun ReactiveVoiceGlobe(
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        ringTint.copy(alpha = if (phase == VoiceTurnPhase.SPEAKING) 0.26f else 0.14f + micLevel * 0.18f),
+                        ringTint.copy(alpha = if (phase == VoiceTurnPhase.SPEAKING) 0.26f else 0.14f + micLevel * 0.22f),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
@@ -989,7 +985,7 @@ private fun ReactiveVoiceGlobe(
                 val waveAmp = when {
                     isSpeaking -> globeRadius * (0.20f + 0.08f * pulseProgress)
                     phase == VoiceTurnPhase.THINKING -> globeRadius * 0.10f
-                    isListening -> globeRadius * (0.05f + micLevel * 0.14f)
+                    isListening -> globeRadius * (0.04f + micLevel * 0.09f)
                     else -> globeRadius * 0.04f
                 }
 
@@ -997,7 +993,7 @@ private fun ReactiveVoiceGlobe(
                 val backWavePath = Path().apply {
                     val left = cx - globeRadius
                     val right = cx + globeRadius
-                    val baseY = cy + globeRadius * 0.04f
+                    val baseY = cy + globeRadius * 0.06f
                     moveTo(left, cy + globeRadius)
                     val steps = 36
                     for (i in 0..steps) {
@@ -1011,14 +1007,14 @@ private fun ReactiveVoiceGlobe(
                 }
                 drawPath(
                     path = backWavePath,
-                    color = secondaryColor.copy(alpha = if (isSpeaking) 0.26f else 0.16f)
+                    color = secondaryColor.copy(alpha = if (isSpeaking) 0.26f else 0.14f)
                 )
 
                 // Front primary glowing liquid wave layer inside globe
                 val frontWavePath = Path().apply {
                     val left = cx - globeRadius
                     val right = cx + globeRadius
-                    val baseY = cy + globeRadius * 0.10f
+                    val baseY = cy + globeRadius * 0.12f
                     moveTo(left, cy + globeRadius)
                     val steps = 36
                     for (i in 0..steps) {
@@ -1034,52 +1030,78 @@ private fun ReactiveVoiceGlobe(
                     path = frontWavePath,
                     brush = Brush.verticalGradient(
                         colors = listOf(
-                            ringTint.copy(alpha = if (isSpeaking) 0.62f else 0.34f + micLevel * 0.25f),
-                            ringTint.copy(alpha = 0.14f)
+                            ringTint.copy(alpha = if (isSpeaking) 0.62f else 0.22f + micLevel * 0.18f),
+                            ringTint.copy(alpha = 0.10f)
                         ),
                         startY = cy - globeRadius * 0.25f,
                         endY = cy + globeRadius
                     )
                 )
 
-                // Crisp animated wave crest line & secondary harmonic ribbon
-                val crestPath = Path().apply {
-                    val left = cx - globeRadius
-                    val right = cx + globeRadius
-                    val baseY = cy - globeRadius * 0.04f
-                    val steps = 40
-                    for (i in 0..steps) {
-                        val t = i / steps.toFloat()
-                        val x = left + t * (right - left)
-                        val envelope = sin(t * PI.toFloat())
-                        val y = baseY + sin(t * 3.2f * PI.toFloat() + wavePhase * 1.25f) * waveAmp * 1.15f * envelope
-                        if (i == 0) moveTo(x, y) else lineTo(x, y)
+                if (isListening) {
+                    // Calm attentive AI-hearing acoustic pickup bars centered in the globe
+                    val barCount = 7
+                    val barSpacing = globeRadius * 0.18f
+                    val barWidth = 3.2.dp.toPx()
+                    val startX = cx - ((barCount - 1) * barSpacing) / 2f
+                    for (i in 0 until barCount) {
+                        val distFromCenter = kotlin.math.abs(i - (barCount - 1) / 2f) / ((barCount - 1) / 2f)
+                        val centerWeight = 1f - distFromCenter * 0.45f
+                        val idleBreath = 0.5f + 0.5f * sin(wavePhase * 1.3f + i * 0.85f)
+                        val voiceMotion = 0.5f + 0.5f * sin(wavePhase * 2.2f + i * 1.1f)
+                        val barHalfHeight = globeRadius * (
+                            (0.08f + idleBreath * 0.08f) +
+                                (micLevel * 0.34f * (0.45f + 0.55f * voiceMotion))
+                            ) * centerWeight
+                        val bx = startX + i * barSpacing
+                        drawLine(
+                            color = ringTint.copy(alpha = 0.55f + micLevel * 0.40f),
+                            start = Offset(bx, cy - barHalfHeight),
+                            end = Offset(bx, cy + barHalfHeight),
+                            strokeWidth = barWidth,
+                            cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        )
                     }
-                }
-                drawPath(
-                    path = crestPath,
-                    color = ringTint.copy(alpha = if (isSpeaking) 0.92f else 0.45f + micLevel * 0.4f),
-                    style = Stroke(width = if (isSpeaking) 2.4.dp.toPx() else 1.6.dp.toPx())
-                )
+                } else {
+                    // Speaking / thinking / idle flowing wave crests
+                    val crestPath = Path().apply {
+                        val left = cx - globeRadius
+                        val right = cx + globeRadius
+                        val baseY = cy - globeRadius * 0.04f
+                        val steps = 40
+                        for (i in 0..steps) {
+                            val t = i / steps.toFloat()
+                            val x = left + t * (right - left)
+                            val envelope = sin(t * PI.toFloat())
+                            val y = baseY + sin(t * 3.2f * PI.toFloat() + wavePhase * 1.25f) * waveAmp * 1.15f * envelope
+                            if (i == 0) moveTo(x, y) else lineTo(x, y)
+                        }
+                    }
+                    drawPath(
+                        path = crestPath,
+                        color = ringTint.copy(alpha = if (isSpeaking) 0.92f else 0.45f),
+                        style = Stroke(width = if (isSpeaking) 2.4.dp.toPx() else 1.6.dp.toPx())
+                    )
 
-                val harmonicCrestPath = Path().apply {
-                    val left = cx - globeRadius
-                    val right = cx + globeRadius
-                    val baseY = cy + globeRadius * 0.08f
-                    val steps = 40
-                    for (i in 0..steps) {
-                        val t = i / steps.toFloat()
-                        val x = left + t * (right - left)
-                        val envelope = sin(t * PI.toFloat())
-                        val y = baseY + cos(t * 2.5f * PI.toFloat() - wavePhase) * waveAmp * 0.85f * envelope
-                        if (i == 0) moveTo(x, y) else lineTo(x, y)
+                    val harmonicCrestPath = Path().apply {
+                        val left = cx - globeRadius
+                        val right = cx + globeRadius
+                        val baseY = cy + globeRadius * 0.08f
+                        val steps = 40
+                        for (i in 0..steps) {
+                            val t = i / steps.toFloat()
+                            val x = left + t * (right - left)
+                            val envelope = sin(t * PI.toFloat())
+                            val y = baseY + cos(t * 2.5f * PI.toFloat() - wavePhase) * waveAmp * 0.85f * envelope
+                            if (i == 0) moveTo(x, y) else lineTo(x, y)
+                        }
                     }
+                    drawPath(
+                        path = harmonicCrestPath,
+                        color = secondaryColor.copy(alpha = if (isSpeaking) 0.68f else 0.32f),
+                        style = Stroke(width = 1.4.dp.toPx())
+                    )
                 }
-                drawPath(
-                    path = harmonicCrestPath,
-                    color = secondaryColor.copy(alpha = if (isSpeaking) 0.68f else 0.32f),
-                    style = Stroke(width = 1.4.dp.toPx())
-                )
             }
 
             // Crisp round globe border rim
