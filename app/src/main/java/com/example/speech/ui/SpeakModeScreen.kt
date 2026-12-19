@@ -91,6 +91,7 @@ import com.example.speech.core.TtsManagerState
 import com.example.speech.core.VoiceConversationTtsState
 import com.example.speech.voice.AndroidLiveSpeechListener
 import com.example.ui.screens.CharacterAvatarThumb
+import com.example.ui.theme.LocalRoleplayActionColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.cos
@@ -406,53 +407,50 @@ fun SpeakModeScreen(
 
     val activeChar = resolvedCharacter
     val isCharacterCall = characterId != null
+    val colorScheme = MaterialTheme.colorScheme
+    val roleplayAccent = LocalRoleplayActionColor.current
+    val primaryAccent = if (isCharacterCall) roleplayAccent else colorScheme.primary
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF03050B))
+            .background(colorScheme.background)
             .testTag(if (isCharacterCall) "character_call_screen" else "speak_mode_screen")
     ) {
-        // Gemini Live bottom-up cosmic sapphire/violet/cyan atmospheric glow
+        // Subtle monochrome (or character-accented) ambient sheen matching LocalMindTheme
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
             val activityBoost = when (phase) {
-                VoiceTurnPhase.SPEAKING -> 0.42f + 0.18f * pulseProgress
-                VoiceTurnPhase.LISTENING -> 0.28f + smoothMicLevel * 0.34f
-                VoiceTurnPhase.THINKING -> 0.32f + 0.12f * pulseProgress
-                VoiceTurnPhase.PREPARING -> 0.20f
-                else -> 0.12f
+                VoiceTurnPhase.SPEAKING -> 0.14f + 0.08f * pulseProgress
+                VoiceTurnPhase.LISTENING -> 0.10f + smoothMicLevel * 0.12f
+                VoiceTurnPhase.THINKING -> 0.11f + 0.05f * pulseProgress
+                VoiceTurnPhase.PREPARING -> 0.07f
+                else -> 0.04f
             }
 
             drawRect(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color(0xFF2563EB).copy(alpha = activityBoost),
-                        Color(0xFF1D4ED8).copy(alpha = activityBoost * 0.55f),
+                        primaryAccent.copy(alpha = activityBoost),
+                        colorScheme.onSurface.copy(alpha = activityBoost * 0.35f),
                         Color.Transparent
                     ),
                     center = Offset(w * 0.5f, h * 0.96f),
-                    radius = w * 1.15f
+                    radius = w * 1.1f
                 )
             )
 
-            val centerGlowColor = when (phase) {
-                VoiceTurnPhase.SPEAKING -> Color(0xFF60A5FA)
-                VoiceTurnPhase.THINKING -> Color(0xFF818CF8)
-                VoiceTurnPhase.LISTENING -> Color(0xFF38BDF8)
-                else -> Color(0xFF475569)
-            }
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        centerGlowColor.copy(alpha = activityBoost * 0.55f),
+                        primaryAccent.copy(alpha = activityBoost * 0.65f),
                         Color.Transparent
                     ),
                     center = Offset(w * 0.5f, h * 0.46f),
-                    radius = w * (0.48f + smoothMicLevel * 0.16f + 0.06f * pulseProgress)
+                    radius = w * (0.46f + smoothMicLevel * 0.14f + 0.05f * pulseProgress)
                 ),
-                radius = w * 0.65f,
+                radius = w * 0.62f,
                 center = Offset(w * 0.5f, h * 0.46f)
             )
         }
@@ -465,16 +463,16 @@ fun SpeakModeScreen(
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Minimal Top Bar: session badge + TTS voice/model controls
+            // Minimal Top Bar matching Chat & Characters header pills
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    color = Color(0xFF0E1424).copy(alpha = 0.86f),
+                    color = colorScheme.surfaceContainer,
                     shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    border = BorderStroke(1.dp, colorScheme.outline),
                     modifier = Modifier.weight(1f, fill = false)
                 ) {
                     Row(
@@ -485,25 +483,25 @@ fun SpeakModeScreen(
                         Icon(
                             imageVector = Icons.Default.GraphicEq,
                             contentDescription = null,
-                            tint = Color(0xFF60A5FA),
+                            tint = primaryAccent,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
                             text = if (isCharacterCall) {
                                 activeChar?.displayName?.ifBlank { activeChar.effectiveCharName } ?: "Character Call"
                             } else {
-                                "Live"
+                                "Speak Mode"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
+                            color = colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "· ${inferenceState.activeModel?.displayName ?: activeTtsModelName}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.62f),
+                            color = colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
@@ -521,7 +519,7 @@ fun SpeakModeScreen(
                         Icon(
                             imageVector = Icons.Default.RecordVoiceOver,
                             contentDescription = "Choose voice model",
-                            tint = Color.White.copy(alpha = 0.85f)
+                            tint = colorScheme.onSurface
                         )
                     }
                     IconButton(
@@ -531,7 +529,7 @@ fun SpeakModeScreen(
                         Icon(
                             imageVector = Icons.Default.Tune,
                             contentDescription = "Voice settings",
-                            tint = Color.White.copy(alpha = 0.85f)
+                            tint = colorScheme.onSurface
                         )
                     }
                 }
@@ -557,7 +555,10 @@ fun SpeakModeScreen(
                             micLevel = smoothMicLevel,
                             pulseProgress = pulseProgress,
                             orbitAngle = orbitAngle,
-                            drawInnerSpark = !isCharacterCall
+                            drawInnerSpark = !isCharacterCall,
+                            primaryColor = primaryAccent,
+                            secondaryColor = colorScheme.onSurfaceVariant,
+                            surfaceAccent = colorScheme.surfaceContainerHigh
                         )
 
                         if (isCharacterCall) {
@@ -574,7 +575,7 @@ fun SpeakModeScreen(
                             text = activeChar.displayName.ifBlank { activeChar.effectiveCharName },
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
+                            color = colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -582,9 +583,9 @@ fun SpeakModeScreen(
 
                     // Minimal single-status pill (never displays spoken transcript text)
                     Surface(
-                        color = Color(0xFF0E1424).copy(alpha = 0.82f),
+                        color = colorScheme.surfaceContainer,
                         shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                        border = BorderStroke(1.dp, colorScheme.outline),
                         modifier = Modifier.testTag("speak_mode_status_pill")
                     ) {
                         Row(
@@ -596,14 +597,15 @@ fun SpeakModeScreen(
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(13.dp),
                                     strokeWidth = 2.dp,
-                                    color = Color(0xFF60A5FA)
+                                    color = primaryAccent
                                 )
                             } else {
                                 val dotColor = when (phase) {
-                                    VoiceTurnPhase.LISTENING -> Color(0xFF38BDF8)
-                                    VoiceTurnPhase.SPEAKING -> Color(0xFF60A5FA)
-                                    VoiceTurnPhase.PERMISSION_REQUIRED, VoiceTurnPhase.NO_MODEL -> Color(0xFFF59E0B)
-                                    else -> Color.White.copy(alpha = 0.45f)
+                                    VoiceTurnPhase.LISTENING,
+                                    VoiceTurnPhase.SPEAKING -> primaryAccent
+                                    VoiceTurnPhase.PERMISSION_REQUIRED,
+                                    VoiceTurnPhase.NO_MODEL -> colorScheme.onSurface
+                                    else -> colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
                                 }
                                 Box(
                                     modifier = Modifier
@@ -619,7 +621,7 @@ fun SpeakModeScreen(
                                     else -> phase.statusLabel
                                 },
                                 style = MaterialTheme.typography.labelLarge,
-                                color = Color.White.copy(alpha = 0.92f)
+                                color = colorScheme.onSurface
                             )
                         }
                     }
@@ -631,9 +633,9 @@ fun SpeakModeScreen(
                         exit = fadeOut(tween(150))
                     ) {
                         Surface(
-                            color = Color(0xFF111827).copy(alpha = 0.94f),
+                            color = colorScheme.surfaceContainer,
                             shape = RoundedCornerShape(18.dp),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                            border = BorderStroke(1.dp, colorScheme.outline),
                             modifier = Modifier
                                 .widthIn(max = 330.dp)
                                 .fillMaxWidth()
@@ -650,7 +652,7 @@ fun SpeakModeScreen(
                                         else -> errorMessage.orEmpty()
                                     },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.86f),
+                                    color = colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -676,7 +678,7 @@ fun SpeakModeScreen(
                                         }
                                         else -> {
                                             TextButton(onClick = { errorMessage = null }) {
-                                                Text("Dismiss", color = Color.White.copy(alpha = 0.78f))
+                                                Text("Dismiss")
                                             }
                                             Button(
                                                 onClick = {
@@ -697,11 +699,11 @@ fun SpeakModeScreen(
                 }
             }
 
-            // Bottom Gemini Live Controls Dock
+            // Bottom Controls Dock matching LocalMind surface containers
             Surface(
-                color = Color(0xFF0E1424).copy(alpha = 0.88f),
+                color = colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(40.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                border = BorderStroke(1.dp, colorScheme.outline),
                 modifier = Modifier
                     .padding(bottom = 10.dp)
                     .testTag("speak_mode_controls_dock")
@@ -729,7 +731,8 @@ fun SpeakModeScreen(
                             }
                         },
                         shape = CircleShape,
-                        color = if (isPaused) Color(0xFF2563EB) else Color(0xFF1A2236),
+                        color = if (isPaused) colorScheme.primary else colorScheme.surfaceContainerHigh,
+                        border = if (isPaused) null else BorderStroke(1.dp, colorScheme.outline),
                         modifier = Modifier
                             .size(56.dp)
                             .testTag("speak_mode_pause_btn")
@@ -738,13 +741,14 @@ fun SpeakModeScreen(
                             Icon(
                                 imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                                 contentDescription = if (isPaused) "Resume live conversation" else "Hold live conversation",
-                                tint = Color.White,
+                                tint = if (isPaused) colorScheme.onPrimary else colorScheme.onSurface,
                                 modifier = Modifier.size(26.dp)
                             )
                         }
                     }
 
                     // Primary Mic / Mute / Barge-In Interrupt Button
+                    val micActive = !(isMuted || !hasMicPermission)
                     Surface(
                         onClick = {
                             if (!hasMicPermission) {
@@ -774,14 +778,10 @@ fun SpeakModeScreen(
                             }
                         },
                         shape = CircleShape,
-                        color = when {
-                            turnInFlight || phase == VoiceTurnPhase.SPEAKING -> Color(0xFF2563EB)
-                            isMuted || !hasMicPermission -> Color(0xFF2B2230)
-                            else -> Color(0xFF1D4ED8)
-                        },
+                        color = if (micActive) colorScheme.primary else colorScheme.surfaceContainerHigh,
                         border = BorderStroke(
-                            width = 2.dp,
-                            color = if (phase == VoiceTurnPhase.LISTENING) Color(0xFF7DD3FC) else Color.White.copy(alpha = 0.22f)
+                            width = if (phase == VoiceTurnPhase.LISTENING) 2.dp else 1.dp,
+                            color = if (micActive) colorScheme.primary else colorScheme.outline
                         ),
                         modifier = Modifier
                             .size(68.dp)
@@ -789,13 +789,13 @@ fun SpeakModeScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = if (isMuted || !hasMicPermission) Icons.Default.MicOff else Icons.Default.Mic,
+                                imageVector = if (!micActive) Icons.Default.MicOff else Icons.Default.Mic,
                                 contentDescription = when {
                                     turnInFlight || phase == VoiceTurnPhase.SPEAKING -> "Interrupt AI and speak"
                                     isMuted -> "Unmute microphone"
                                     else -> "Mute microphone"
                                 },
-                                tint = Color.White,
+                                tint = if (micActive) colorScheme.onPrimary else colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(30.dp)
                             )
                         }
@@ -805,7 +805,8 @@ fun SpeakModeScreen(
                     Surface(
                         onClick = { shutdownAndClose() },
                         shape = CircleShape,
-                        color = Color(0xFFDC2626),
+                        color = colorScheme.surfaceContainerHighest,
+                        border = BorderStroke(1.dp, colorScheme.outline),
                         modifier = Modifier
                             .size(56.dp)
                             .testTag("speak_mode_end_btn")
@@ -814,7 +815,7 @@ fun SpeakModeScreen(
                             Icon(
                                 imageVector = if (isCharacterCall) Icons.Default.CallEnd else Icons.Default.Close,
                                 contentDescription = if (isCharacterCall) "End character call" else "Exit speak mode",
-                                tint = Color.White,
+                                tint = colorScheme.onSurface,
                                 modifier = Modifier.size(26.dp)
                             )
                         }
@@ -831,7 +832,10 @@ private fun ReactiveVoiceAuraRings(
     micLevel: Float,
     pulseProgress: Float,
     orbitAngle: Float,
-    drawInnerSpark: Boolean
+    drawInnerSpark: Boolean,
+    primaryColor: Color,
+    secondaryColor: Color,
+    surfaceAccent: Color
 ) {
     Canvas(modifier = Modifier.fillMaxSize()) {
         val cx = size.width / 2f
@@ -845,53 +849,48 @@ private fun ReactiveVoiceAuraRings(
             else -> 0.66f
         }
 
-        val primaryColor = when (phase) {
-            VoiceTurnPhase.LISTENING -> Color(0xFF38BDF8)
-            VoiceTurnPhase.SPEAKING -> Color(0xFF60A5FA)
-            VoiceTurnPhase.THINKING -> Color(0xFF818CF8)
-            else -> Color(0xFF64748B)
-        }
-        val secondaryColor = when (phase) {
-            VoiceTurnPhase.SPEAKING -> Color(0xFF34D399)
-            VoiceTurnPhase.LISTENING -> Color(0xFF818CF8)
-            else -> Color(0xFF3B82F6)
+        val ringTint = when (phase) {
+            VoiceTurnPhase.LISTENING,
+            VoiceTurnPhase.SPEAKING,
+            VoiceTurnPhase.THINKING -> primaryColor
+            else -> secondaryColor
         }
 
         // Outer soft halo ring
         drawCircle(
             brush = Brush.sweepGradient(
                 colors = listOf(
-                    primaryColor.copy(alpha = 0.65f),
-                    secondaryColor.copy(alpha = 0.45f),
-                    primaryColor.copy(alpha = 0.65f)
+                    ringTint.copy(alpha = 0.65f),
+                    secondaryColor.copy(alpha = 0.32f),
+                    ringTint.copy(alpha = 0.65f)
                 ),
                 center = Offset(cx, cy)
             ),
             radius = maxR * activeScale,
             center = Offset(cx, cy),
-            style = Stroke(width = 3.dp.toPx())
+            style = Stroke(width = 2.5.dp.toPx())
         )
 
         // Secondary harmonic ring
         val angleRad = Math.toRadians(orbitAngle.toDouble())
         val offsetCenter = Offset(
-            cx + (cos(angleRad) * 6f).toFloat(),
-            cy + (sin(angleRad) * 6f).toFloat()
+            cx + (cos(angleRad) * 5f).toFloat(),
+            cy + (sin(angleRad) * 5f).toFloat()
         )
         drawCircle(
-            color = secondaryColor.copy(alpha = 0.34f),
+            color = secondaryColor.copy(alpha = 0.28f),
             radius = maxR * (activeScale - 0.10f).coerceAtLeast(0.4f),
             center = offsetCenter,
-            style = Stroke(width = 1.5.dp.toPx())
+            style = Stroke(width = 1.2.dp.toPx())
         )
 
         if (drawInnerSpark) {
-            // Core luminous orb
+            // Core luminous orb matching theme surface contrast
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        primaryColor.copy(alpha = 0.42f),
-                        Color(0xFF1E3A8A).copy(alpha = 0.24f),
+                        ringTint.copy(alpha = 0.22f),
+                        surfaceAccent.copy(alpha = 0.38f),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
@@ -901,7 +900,7 @@ private fun ReactiveVoiceAuraRings(
                 center = Offset(cx, cy)
             )
 
-            // 4-point Gemini-inspired star at center
+            // 4-point crisp star at center
             val starRadius = maxR * (0.28f + micLevel * 0.08f + if (phase == VoiceTurnPhase.SPEAKING) pulseProgress * 0.05f else 0f)
             val innerCurve = starRadius * 0.24f
             val starPath = Path().apply {
@@ -916,9 +915,9 @@ private fun ReactiveVoiceAuraRings(
                 path = starPath,
                 brush = Brush.linearGradient(
                     colors = listOf(
-                        Color(0xFF60A5FA),
-                        Color(0xFF38BDF8),
-                        Color(0xFF34D399)
+                        ringTint,
+                        ringTint.copy(alpha = 0.78f),
+                        secondaryColor
                     ),
                     start = Offset(cx - starRadius, cy - starRadius),
                     end = Offset(cx + starRadius, cy + starRadius)

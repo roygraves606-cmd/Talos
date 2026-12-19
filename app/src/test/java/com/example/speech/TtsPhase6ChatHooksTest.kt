@@ -7,6 +7,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.example.data.local.ChatMessageEntity
 import com.example.inference.InferenceRuntimeState
 import com.example.speech.audio.AudioPlaybackState
@@ -133,8 +134,8 @@ class TtsPhase6ChatHooksTest {
         assertNull(autoSpokenId)
 
         // Message 1 is speaking -> tapping toggles pause and Stop button is visible
-        composeRule.onNodeWithTag("tts_msg_play_pause_1").performClick()
-        composeRule.onNodeWithTag("tts_msg_stop_1").performClick()
+        composeRule.onNodeWithTag("tts_msg_play_pause_1").performScrollTo().performClick()
+        composeRule.onNodeWithTag("tts_msg_stop_1").performScrollTo().performClick()
         assertEquals(1, toggleCount)
         assertEquals(1, stopCount)
 

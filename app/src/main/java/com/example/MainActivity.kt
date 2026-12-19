@@ -612,7 +612,7 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                 onStopGeneration = viewModel::stopChatGeneration,
                                 onEndVoiceSession = { ttsViewModel?.endVoiceConversationSession() },
                                 onOpenTtsModelPicker = { showTtsModelPicker = true },
-                                onOpenSpeechSettings = { navigateTo(SpeechSettingsRoute) },
+                                onOpenSpeechSettings = { navController.navigate(SpeechSettingsRoute) },
                                 onGoToModels = { navigateTo(ModelsRoute) },
                                 onClose = { navController.popBackStack() }
                             )

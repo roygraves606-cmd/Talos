@@ -42,6 +42,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -107,6 +108,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -1490,261 +1492,291 @@ fun AiChatScreen(
             exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
         ) {
             chatState.stagedImageUri?.let { uri ->
-                Row(
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(bottom = 8.dp)
+                        .testTag("staged_image_preview")
                 ) {
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .size(64.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        AsyncImage(
-                            model = uri,
-                            contentDescription = "Staged image thumbnail",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        when (chatState.stagedImageState) {
-                            is com.example.inference.StagedImageState.Preparing -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color.Black.copy(alpha = 0.4f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        strokeWidth = 2.dp,
-                                        color = Color.White
-                                    )
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
+                        ) {
+                            AsyncImage(
+                                model = uri,
+                                contentDescription = "Staged image thumbnail",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            when (chatState.stagedImageState) {
+                                is com.example.inference.StagedImageState.Preparing -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = 0.45f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    }
                                 }
+                                else -> Unit
                             }
-                            else -> Unit
                         }
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = when (chatState.stagedImageState) {
-                                is com.example.inference.StagedImageState.Preparing -> "Preparing image…"
-                                is com.example.inference.StagedImageState.Ready -> "Image ready (vlm)"
-                                is com.example.inference.StagedImageState.Error -> "Preprocessing failed"
-                                else -> "Attached image"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (chatState.stagedImageState is com.example.inference.StagedImageState.Error) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            }
-                        )
-                        Text(
-                            text = "Tap send to query local vision model",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(
-                        onClick = onRemoveStagedImage,
-                        modifier = Modifier.testTag("remove_staged_image_btn")
-                    ) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Remove attached image",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when (chatState.stagedImageState) {
+                                    is com.example.inference.StagedImageState.Preparing -> "Preparing image…"
+                                    is com.example.inference.StagedImageState.Ready -> "Image ready (vlm)"
+                                    is com.example.inference.StagedImageState.Error -> "Preprocessing failed"
+                                    else -> "Attached image"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (chatState.stagedImageState is com.example.inference.StagedImageState.Error) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            )
+                            Text(
+                                text = "Tap send to query local vision model",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onRemoveStagedImage,
+                            modifier = Modifier.testTag("remove_staged_image_btn")
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Remove attached image",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Floating Pill Composer
+        // Aligned Two-Row Floating Composer (full-width input + aligned bottom action bar)
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(24.dp),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.Bottom
+            Column(
+                modifier = Modifier.fillMaxWidth()
             ) {
-                IconButton(
-                    onClick = { launchImagePicker() },
-                    modifier = Modifier
-                        .padding(bottom = 2.dp)
-                        .testTag("chat_attach_image_btn")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Image,
-                        contentDescription = "Attach image for vision chat",
-                        tint = if (chatState.stagedImageUri != null) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-                }
-                Box(modifier = Modifier.padding(bottom = 2.dp)) {
-                    IconButton(
-                        onClick = { showAttachMenu = true },
-                        modifier = Modifier.testTag("chat_attach_more_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AttachFile,
-                            contentDescription = "Attach file or paste clipboard image",
-                            tint = if (chatState.stagedFile != null) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = showAttachMenu,
-                        onDismissRequest = { showAttachMenu = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Attach Image") },
-                            leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) },
-                            onClick = {
-                                showAttachMenu = false
-                                launchImagePicker()
-                            },
-                            modifier = Modifier.testTag("attach_menu_image")
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Paste Image from Clipboard") },
-                            leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null) },
-                            onClick = {
-                                showAttachMenu = false
-                                pasteImageFromClipboard()
-                            },
-                            modifier = Modifier.testTag("attach_menu_paste_image")
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Attach File (TXT, JSON, PDF, DOCX)") },
-                            leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
-                            onClick = {
-                                showAttachMenu = false
-                                runCatching { openDocumentLauncher.launch(arrayOf("*/*")) }
-                            },
-                            modifier = Modifier.testTag("attach_menu_file")
-                        )
-                    }
-                }
-                if (onSpeakMessage != null || onOpenTtsModelPicker != null || onToggleAutoSpeak != null || onOpenSpeechSettings != null) {
-                    IconButton(
-                        onClick = { showVoiceMenu = true },
-                        modifier = Modifier
-                            .padding(bottom = 2.dp)
-                            .testTag("chat_composer_voice_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.RecordVoiceOver,
-                            contentDescription = "Voice & Speech Controls",
-                            tint = if (chatTtsState.isChatPlaybackActive || chatTtsState.autoSpeakEnabled) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                }
-                TextField(
+                BasicTextField(
                     value = input,
                     onValueChange = { input = it },
-                    placeholder = {
-                        Text(
-                            if (chatState.supportsVision) "Message or paste image…" else "Message local model…",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    maxLines = 4,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Color.Transparent,
-                        unfocusedContainerColor = Color.Transparent,
-                        disabledContainerColor = Color.Transparent,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent
+                    maxLines = 5,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface
                     ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    decorationBox = { innerTextField ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (input.isEmpty()) {
+                                Text(
+                                    text = if (chatState.supportsVision) "Message or paste image…" else "Message local model…",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            innerTextField()
+                        }
+                    },
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .contentReceiver(receiveContentListener)
                         .testTag("chat_input")
                 )
-                Spacer(Modifier.width(4.dp))
-                if (inferenceState.isGenerating) {
-                    Surface(
-                        onClick = onStopGeneration,
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .padding(bottom = 2.dp)
-                            .size(48.dp)
-                            .testTag("chat_stop_btn")
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp, end = 8.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        IconButton(
+                            onClick = { launchImagePicker() },
+                            modifier = Modifier.testTag("chat_attach_image_btn")
+                        ) {
                             Icon(
-                                Icons.Default.Stop,
-                                contentDescription = "Stop Generation",
-                                tint = MaterialTheme.colorScheme.onPrimary,
+                                imageVector = Icons.Default.Image,
+                                contentDescription = "Attach image for vision chat",
+                                tint = if (chatState.stagedImageUri != null) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                                 modifier = Modifier.size(20.dp)
                             )
                         }
+                        Box {
+                            IconButton(
+                                onClick = { showAttachMenu = true },
+                                modifier = Modifier.testTag("chat_attach_more_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AttachFile,
+                                    contentDescription = "Attach file or paste clipboard image",
+                                    tint = if (chatState.stagedFile != null) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showAttachMenu,
+                                onDismissRequest = { showAttachMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Attach Image") },
+                                    leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) },
+                                    onClick = {
+                                        showAttachMenu = false
+                                        launchImagePicker()
+                                    },
+                                    modifier = Modifier.testTag("attach_menu_image")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Paste Image from Clipboard") },
+                                    leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null) },
+                                    onClick = {
+                                        showAttachMenu = false
+                                        pasteImageFromClipboard()
+                                    },
+                                    modifier = Modifier.testTag("attach_menu_paste_image")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Attach File (TXT, JSON, PDF, DOCX)") },
+                                    leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
+                                    onClick = {
+                                        showAttachMenu = false
+                                        runCatching { openDocumentLauncher.launch(arrayOf("*/*")) }
+                                    },
+                                    modifier = Modifier.testTag("attach_menu_file")
+                                )
+                            }
+                        }
+                        if (onSpeakMessage != null || onOpenTtsModelPicker != null || onToggleAutoSpeak != null || onOpenSpeechSettings != null) {
+                            IconButton(
+                                onClick = { showVoiceMenu = true },
+                                modifier = Modifier.testTag("chat_composer_voice_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.RecordVoiceOver,
+                                    contentDescription = "Voice & Speech Controls",
+                                    tint = if (chatTtsState.isChatPlaybackActive || chatTtsState.autoSpeakEnabled) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
                     }
-                } else {
-                    val isImagePreparing = chatState.stagedImageState is com.example.inference.StagedImageState.Preparing
-                    val hasPayload = input.isNotBlank() || chatState.stagedImagePath != null || chatState.stagedFile != null
-                    if (!hasPayload && !isImagePreparing && onOpenSpeakMode != null) {
+
+                    Spacer(Modifier.weight(1f))
+
+                    if (inferenceState.isGenerating) {
                         Surface(
-                            onClick = onOpenSpeakMode,
+                            onClick = onStopGeneration,
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
-                                .padding(bottom = 2.dp)
                                 .size(48.dp)
-                                .testTag("chat_speak_mode_btn")
+                                .testTag("chat_stop_btn")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    Icons.Default.GraphicEq,
-                                    contentDescription = "Start Live Speak Mode",
+                                    Icons.Default.Stop,
+                                    contentDescription = "Stop Generation",
                                     tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(21.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                     } else {
-                        val canSend = inferenceState.isReady && !isImagePreparing && hasPayload
-                        Surface(
-                            onClick = {
-                                val txt = input
-                                input = ""
-                                onSendMessage(txt)
-                            },
-                            enabled = canSend,
-                            shape = CircleShape,
-                            color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier
-                                .padding(bottom = 2.dp)
-                                .size(48.dp)
-                                .testTag("chat_send_btn")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.ArrowForward,
-                                    contentDescription = "Send Message",
-                                    tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                        val isImagePreparing = chatState.stagedImageState is com.example.inference.StagedImageState.Preparing
+                        val hasPayload = input.isNotBlank() || chatState.stagedImagePath != null || chatState.stagedFile != null
+                        if (!hasPayload && !isImagePreparing && onOpenSpeakMode != null) {
+                            Surface(
+                                onClick = onOpenSpeakMode,
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("chat_speak_mode_btn")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Default.GraphicEq,
+                                        contentDescription = "Start Live Speak Mode",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            val canSend = inferenceState.isReady && !isImagePreparing && hasPayload
+                            Surface(
+                                onClick = {
+                                    val txt = input
+                                    input = ""
+                                    onSendMessage(txt)
+                                },
+                                enabled = canSend,
+                                shape = CircleShape,
+                                color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("chat_send_btn")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.ArrowForward,
+                                        contentDescription = "Send Message",
+                                        tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
