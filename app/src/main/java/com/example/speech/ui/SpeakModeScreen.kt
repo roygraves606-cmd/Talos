@@ -77,6 +77,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -94,6 +95,7 @@ import com.example.ui.screens.CharacterAvatarThumb
 import com.example.ui.theme.LocalRoleplayActionColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -385,12 +387,12 @@ fun SpeakModeScreen(
         animationSpec = spring(stiffness = 380f),
         label = "speak_mic_rms"
     )
-    val infinite = rememberInfiniteTransition(label = "gemini_aura")
+    val infinite = rememberInfiniteTransition(label = "voice_globe_anim")
     val pulseProgress by infinite.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(2200, easing = FastOutSlowInEasing),
+            animation = tween(2000, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "orb_pulse"
@@ -399,10 +401,28 @@ fun SpeakModeScreen(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(9000, easing = LinearEasing),
+            animation = tween(8000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orb_orbit"
+    )
+    val wavePhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "globe_wave_phase"
+    )
+    val shakePhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(280, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "globe_shake_phase"
     )
 
     val activeChar = resolvedCharacter
@@ -550,15 +570,18 @@ fun SpeakModeScreen(
                         modifier = Modifier.size(220.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        ReactiveVoiceAuraRings(
+                        ReactiveVoiceGlobe(
                             phase = phase,
                             micLevel = smoothMicLevel,
                             pulseProgress = pulseProgress,
                             orbitAngle = orbitAngle,
-                            drawInnerSpark = !isCharacterCall,
+                            wavePhase = wavePhase,
+                            shakePhase = shakePhase,
+                            drawInnerGlobe = !isCharacterCall,
                             primaryColor = primaryAccent,
                             secondaryColor = colorScheme.onSurfaceVariant,
-                            surfaceAccent = colorScheme.surfaceContainerHigh
+                            surfaceAccent = colorScheme.surfaceContainerHigh,
+                            backgroundColor = colorScheme.background
                         )
 
                         if (isCharacterCall) {
@@ -827,27 +850,34 @@ fun SpeakModeScreen(
 }
 
 @Composable
-private fun ReactiveVoiceAuraRings(
+private fun ReactiveVoiceGlobe(
     phase: VoiceTurnPhase,
     micLevel: Float,
     pulseProgress: Float,
     orbitAngle: Float,
-    drawInnerSpark: Boolean,
+    wavePhase: Float,
+    shakePhase: Float,
+    drawInnerGlobe: Boolean,
     primaryColor: Color,
     secondaryColor: Color,
-    surfaceAccent: Color
+    surfaceAccent: Color,
+    backgroundColor: Color
 ) {
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val cx = size.width / 2f
-        val cy = size.height / 2f
+        val baseCx = size.width / 2f
+        val baseCy = size.height / 2f
         val maxR = size.minDimension / 2f
 
-        val activeScale = when (phase) {
-            VoiceTurnPhase.LISTENING -> 0.72f + micLevel * 0.24f + pulseProgress * 0.04f
-            VoiceTurnPhase.SPEAKING -> 0.76f + pulseProgress * 0.16f
-            VoiceTurnPhase.THINKING -> 0.68f + pulseProgress * 0.08f
-            else -> 0.66f
+        // Tactile globe shake driven by live user mic volume while listening
+        val shakeAmplitudePx = if (phase == VoiceTurnPhase.LISTENING) {
+            (micLevel * 11.dp.toPx()).coerceIn(0f, 11.dp.toPx())
+        } else {
+            0f
         }
+        val shakeOffsetX = sin(shakePhase * 2.0) * shakeAmplitudePx + cos(shakePhase * 3.0) * (shakeAmplitudePx * 0.45f)
+        val shakeOffsetY = cos(shakePhase * 2.0) * (shakeAmplitudePx * 0.75f) + sin(shakePhase * 5.0) * (shakeAmplitudePx * 0.3f)
+        val cx = baseCx + shakeOffsetX.toFloat()
+        val cy = baseCy + shakeOffsetY.toFloat()
 
         val ringTint = when (phase) {
             VoiceTurnPhase.LISTENING,
@@ -856,72 +886,216 @@ private fun ReactiveVoiceAuraRings(
             else -> secondaryColor
         }
 
+        val activeScale = when (phase) {
+            VoiceTurnPhase.LISTENING -> 0.70f + micLevel * 0.24f + pulseProgress * 0.04f
+            VoiceTurnPhase.SPEAKING -> 0.74f + pulseProgress * 0.16f
+            VoiceTurnPhase.THINKING -> 0.68f + pulseProgress * 0.07f
+            else -> 0.64f
+        }
+
+        // Expanding outer wave ripples when AI is speaking
+        if (phase == VoiceTurnPhase.SPEAKING) {
+            val rippleProgress1 = (wavePhase / (2f * PI.toFloat())) % 1f
+            val rippleProgress2 = (rippleProgress1 + 0.5f) % 1f
+            listOf(rippleProgress1, rippleProgress2).forEach { rp ->
+                drawCircle(
+                    color = ringTint.copy(alpha = (1f - rp) * 0.38f),
+                    radius = maxR * (0.50f + rp * 0.44f),
+                    center = Offset(cx, cy),
+                    style = Stroke(width = (2.2f * (1f - rp * 0.5f)).dp.toPx())
+                )
+            }
+        }
+
         // Outer soft halo ring
         drawCircle(
             brush = Brush.sweepGradient(
                 colors = listOf(
-                    ringTint.copy(alpha = 0.65f),
-                    secondaryColor.copy(alpha = 0.32f),
-                    ringTint.copy(alpha = 0.65f)
+                    ringTint.copy(alpha = if (phase == VoiceTurnPhase.SPEAKING || phase == VoiceTurnPhase.LISTENING) 0.72f else 0.38f),
+                    secondaryColor.copy(alpha = 0.26f),
+                    ringTint.copy(alpha = if (phase == VoiceTurnPhase.SPEAKING || phase == VoiceTurnPhase.LISTENING) 0.72f else 0.38f)
                 ),
                 center = Offset(cx, cy)
             ),
             radius = maxR * activeScale,
             center = Offset(cx, cy),
-            style = Stroke(width = 2.5.dp.toPx())
+            style = Stroke(width = if (phase == VoiceTurnPhase.LISTENING) (2.2f + micLevel * 1.8f).dp.toPx() else 2.2.dp.toPx())
         )
 
-        // Secondary harmonic ring
+        // Secondary harmonic orbit ring
         val angleRad = Math.toRadians(orbitAngle.toDouble())
         val offsetCenter = Offset(
-            cx + (cos(angleRad) * 5f).toFloat(),
-            cy + (sin(angleRad) * 5f).toFloat()
+            cx + (cos(angleRad) * 4.5f).toFloat(),
+            cy + (sin(angleRad) * 4.5f).toFloat()
         )
         drawCircle(
             color = secondaryColor.copy(alpha = 0.28f),
-            radius = maxR * (activeScale - 0.10f).coerceAtLeast(0.4f),
+            radius = maxR * (activeScale - 0.10f).coerceAtLeast(0.42f),
             center = offsetCenter,
             style = Stroke(width = 1.2.dp.toPx())
         )
 
-        if (drawInnerSpark) {
-            // Core luminous orb matching theme surface contrast
+        if (drawInnerGlobe) {
+            val globeRadius = maxR * when (phase) {
+                VoiceTurnPhase.SPEAKING -> 0.46f + pulseProgress * 0.03f
+                VoiceTurnPhase.LISTENING -> 0.45f + micLevel * 0.05f
+                else -> 0.44f
+            }
+
+            // Soft outer glow directly around the round globe
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        ringTint.copy(alpha = 0.22f),
-                        surfaceAccent.copy(alpha = 0.38f),
+                        ringTint.copy(alpha = if (phase == VoiceTurnPhase.SPEAKING) 0.26f else 0.14f + micLevel * 0.18f),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
-                    radius = maxR * 0.54f
+                    radius = globeRadius * 1.42f
                 ),
-                radius = maxR * 0.54f,
+                radius = globeRadius * 1.42f,
                 center = Offset(cx, cy)
             )
 
-            // 4-point crisp star at center
-            val starRadius = maxR * (0.28f + micLevel * 0.08f + if (phase == VoiceTurnPhase.SPEAKING) pulseProgress * 0.05f else 0f)
-            val innerCurve = starRadius * 0.24f
-            val starPath = Path().apply {
-                moveTo(cx, cy - starRadius)
-                quadraticTo(cx + innerCurve, cy - innerCurve, cx + starRadius, cy)
-                quadraticTo(cx + innerCurve, cy + innerCurve, cx, cy + starRadius)
-                quadraticTo(cx - innerCurve, cy + innerCurve, cx - starRadius, cy)
-                quadraticTo(cx - innerCurve, cy - innerCurve, cx, cy - starRadius)
-                close()
+            // Spherical monochrome body gradient (3D orb feel matching LocalMindTheme)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        surfaceAccent,
+                        backgroundColor.copy(alpha = 0.94f),
+                        surfaceAccent.copy(alpha = 0.85f)
+                    ),
+                    center = Offset(cx - globeRadius * 0.28f, cy - globeRadius * 0.28f),
+                    radius = globeRadius * 1.4f
+                ),
+                radius = globeRadius,
+                center = Offset(cx, cy)
+            )
+
+            // Animated waves clipped strictly inside the round globe
+            val globePath = Path().apply {
+                addOval(
+                    androidx.compose.ui.geometry.Rect(
+                        left = cx - globeRadius,
+                        top = cy - globeRadius,
+                        right = cx + globeRadius,
+                        bottom = cy + globeRadius
+                    )
+                )
             }
-            drawPath(
-                path = starPath,
+
+            clipPath(globePath) {
+                val isSpeaking = phase == VoiceTurnPhase.SPEAKING
+                val isListening = phase == VoiceTurnPhase.LISTENING
+                val waveAmp = when {
+                    isSpeaking -> globeRadius * (0.20f + 0.08f * pulseProgress)
+                    phase == VoiceTurnPhase.THINKING -> globeRadius * 0.10f
+                    isListening -> globeRadius * (0.05f + micLevel * 0.14f)
+                    else -> globeRadius * 0.04f
+                }
+
+                // Back subtle wave layer inside globe
+                val backWavePath = Path().apply {
+                    val left = cx - globeRadius
+                    val right = cx + globeRadius
+                    val baseY = cy + globeRadius * 0.04f
+                    moveTo(left, cy + globeRadius)
+                    val steps = 36
+                    for (i in 0..steps) {
+                        val t = i / steps.toFloat()
+                        val x = left + t * (right - left)
+                        val y = baseY + sin(t * 2.4f * PI.toFloat() - wavePhase * 0.85f) * (waveAmp * 0.85f)
+                        lineTo(x, y)
+                    }
+                    lineTo(right, cy + globeRadius)
+                    close()
+                }
+                drawPath(
+                    path = backWavePath,
+                    color = secondaryColor.copy(alpha = if (isSpeaking) 0.26f else 0.16f)
+                )
+
+                // Front primary glowing liquid wave layer inside globe
+                val frontWavePath = Path().apply {
+                    val left = cx - globeRadius
+                    val right = cx + globeRadius
+                    val baseY = cy + globeRadius * 0.10f
+                    moveTo(left, cy + globeRadius)
+                    val steps = 36
+                    for (i in 0..steps) {
+                        val t = i / steps.toFloat()
+                        val x = left + t * (right - left)
+                        val y = baseY + sin(t * 3.0f * PI.toFloat() + wavePhase) * waveAmp
+                        lineTo(x, y)
+                    }
+                    lineTo(right, cy + globeRadius)
+                    close()
+                }
+                drawPath(
+                    path = frontWavePath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            ringTint.copy(alpha = if (isSpeaking) 0.62f else 0.34f + micLevel * 0.25f),
+                            ringTint.copy(alpha = 0.14f)
+                        ),
+                        startY = cy - globeRadius * 0.25f,
+                        endY = cy + globeRadius
+                    )
+                )
+
+                // Crisp animated wave crest line & secondary harmonic ribbon
+                val crestPath = Path().apply {
+                    val left = cx - globeRadius
+                    val right = cx + globeRadius
+                    val baseY = cy - globeRadius * 0.04f
+                    val steps = 40
+                    for (i in 0..steps) {
+                        val t = i / steps.toFloat()
+                        val x = left + t * (right - left)
+                        val envelope = sin(t * PI.toFloat())
+                        val y = baseY + sin(t * 3.2f * PI.toFloat() + wavePhase * 1.25f) * waveAmp * 1.15f * envelope
+                        if (i == 0) moveTo(x, y) else lineTo(x, y)
+                    }
+                }
+                drawPath(
+                    path = crestPath,
+                    color = ringTint.copy(alpha = if (isSpeaking) 0.92f else 0.45f + micLevel * 0.4f),
+                    style = Stroke(width = if (isSpeaking) 2.4.dp.toPx() else 1.6.dp.toPx())
+                )
+
+                val harmonicCrestPath = Path().apply {
+                    val left = cx - globeRadius
+                    val right = cx + globeRadius
+                    val baseY = cy + globeRadius * 0.08f
+                    val steps = 40
+                    for (i in 0..steps) {
+                        val t = i / steps.toFloat()
+                        val x = left + t * (right - left)
+                        val envelope = sin(t * PI.toFloat())
+                        val y = baseY + cos(t * 2.5f * PI.toFloat() - wavePhase) * waveAmp * 0.85f * envelope
+                        if (i == 0) moveTo(x, y) else lineTo(x, y)
+                    }
+                }
+                drawPath(
+                    path = harmonicCrestPath,
+                    color = secondaryColor.copy(alpha = if (isSpeaking) 0.68f else 0.32f),
+                    style = Stroke(width = 1.4.dp.toPx())
+                )
+            }
+
+            // Crisp round globe border rim
+            drawCircle(
                 brush = Brush.linearGradient(
                     colors = listOf(
-                        ringTint,
-                        ringTint.copy(alpha = 0.78f),
-                        secondaryColor
+                        ringTint.copy(alpha = 0.82f),
+                        secondaryColor.copy(alpha = 0.42f),
+                        ringTint.copy(alpha = 0.62f)
                     ),
-                    start = Offset(cx - starRadius, cy - starRadius),
-                    end = Offset(cx + starRadius, cy + starRadius)
-                )
+                    start = Offset(cx - globeRadius, cy - globeRadius),
+                    end = Offset(cx + globeRadius, cy + globeRadius)
+                ),
+                radius = globeRadius,
+                center = Offset(cx, cy),
+                style = Stroke(width = 1.8.dp.toPx())
             )
         }
     }
