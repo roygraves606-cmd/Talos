@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ChatMessageEntity::class,
         RoleplayCharacterEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class LocalMindDatabase : RoomDatabase() {
@@ -113,6 +113,12 @@ abstract class LocalMindDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "chat_messages", "imagePath", "TEXT DEFAULT NULL")
+            }
+        }
+
         fun getInstance(context: Context): LocalMindDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -120,7 +126,7 @@ abstract class LocalMindDatabase : RoomDatabase() {
                     LocalMindDatabase::class.java,
                     "localmind_workstation.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()

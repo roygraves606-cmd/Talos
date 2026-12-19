@@ -51,7 +51,8 @@ class LlamaCppRunner internal constructor(
         val useMmap: Boolean,
         val nBatch: Int,
         val nThreads: Int,
-        val nGpuLayers: Int = 0
+        val nGpuLayers: Int = 0,
+        val mmprojFile: File? = null
     )
 
     data class NativeLibCheckResult(
@@ -115,6 +116,9 @@ class LlamaCppRunner internal constructor(
 
             val ctxId = abs(Random.nextInt()).coerceAtLeast(1)
             val (detachedFd, statSize) = openDetachedReadOnlyFd(file)
+            val mmprojFd = attempt.mmprojFile?.takeIf { it.exists() }?.let {
+                openDetachedReadOnlyFd(it).first
+            } ?: -1
             val params: Map<String, Any> = mapOf(
                 "model" to fileUri,
                 "model_fd" to detachedFd,
@@ -130,11 +134,11 @@ class LlamaCppRunner internal constructor(
                 "lora_scaled" to 1.0,
                 "rope_freq_base" to 0.0,
                 "rope_freq_scale" to 0.0,
-                "mmproj_fd" to -1,
+                "mmproj_fd" to mmprojFd,
                 "image_fds" to emptyList<Int>()
             )
             diagLogger(
-                "LlamaContext init call | ctxId=$ctxId | path=${file.absolutePath} | size=${file.length()} | statSize=$statSize | detachedFd=$detachedFd | n_ctx=${attempt.nCtx} | n_gpu_layers=${attempt.nGpuLayers} | use_mmap=${attempt.useMmap} | n_batch=${attempt.nBatch} | n_threads=${attempt.nThreads}",
+                "LlamaContext init call | ctxId=$ctxId | path=${file.absolutePath} | size=${file.length()} | statSize=$statSize | detachedFd=$detachedFd | mmprojFd=$mmprojFd | n_ctx=${attempt.nCtx} | n_gpu_layers=${attempt.nGpuLayers} | use_mmap=${attempt.useMmap} | n_batch=${attempt.nBatch} | n_threads=${attempt.nThreads}",
                 false
             )
             val preNativeLogs = captureOwnProcessNativeLogs()
@@ -215,6 +219,15 @@ class LlamaCppRunner internal constructor(
         hardware: DeviceHardwareSnapshot,
         architectureHint: String,
         expectedFileSizeBytes: Long
+    ): Result<Unit> = loadModel(file, settings, hardware, architectureHint, expectedFileSizeBytes, null)
+
+    fun loadModel(
+        file: File,
+        settings: InferenceSamplerSettings,
+        hardware: DeviceHardwareSnapshot,
+        architectureHint: String = "",
+        expectedFileSizeBytes: Long = 0L,
+        mmprojFile: File? = null
     ): Result<Unit> {
         return try {
             val rawPath = file.path
@@ -283,7 +296,7 @@ class LlamaCppRunner internal constructor(
                 hardware = hardware,
                 requestedBatch = thermal.batchSize,
                 speedMode = settings.speedMode
-            )
+            ).map { it.copy(mmprojFile = mmprojFile) }
 
             val activeFactory = factoryWithDiag ?: sessionFactory
             val preLoadLogs = runCatching { nativeLogCapture() }.getOrDefault(emptyList())
@@ -395,6 +408,17 @@ class LlamaCppRunner internal constructor(
         isMemoryCritical: () -> Boolean,
         onDelta: (String) -> Unit
     ) {
+        streamChat(prompt, settings, hardware, isMemoryCritical, null, onDelta)
+    }
+
+    fun streamChat(
+        prompt: String,
+        settings: InferenceSamplerSettings,
+        hardware: DeviceHardwareSnapshot,
+        isMemoryCritical: () -> Boolean,
+        imageFile: File? = null,
+        onDelta: (String) -> Unit
+    ) {
         val session = activeSession
         if (session == null || activeContextId == null || loadedFilePath == null) {
             throw IllegalStateException("No llama.cpp GGUF model is loaded.")
@@ -442,24 +466,35 @@ class LlamaCppRunner internal constructor(
         val penaltyWindow = if (settings.speedMode == InferenceSpeedMode.BALANCED) 64 else 32
         val stopTokens = ChatPromptFormatter.stopTokensFor(loadedArchitectureHint)
         recordDiagnostic(
-            "streamChat start | promptChars=${formattedPrompt.length} | speed=${settings.speedMode} | nCtx=$effectiveContextLength | nPredict=$nPredict | threads=$lastThreads | temp=$safeTemp | stops=${stopTokens.size}"
+            "streamChat start | promptChars=${formattedPrompt.length} | speed=${settings.speedMode} | nCtx=$effectiveContextLength | nPredict=$nPredict | threads=$lastThreads | temp=$safeTemp | stops=${stopTokens.size} | image=${imageFile?.name ?: "none"}"
         )
 
+        var imageFdToClose: Int? = null
+        val imageFds: List<Int> = if (imageFile != null && imageFile.exists()) {
+            val (imgFd, _) = openDetachedReadOnlyFd(imageFile)
+            imageFdToClose = imgFd
+            listOf(imgFd)
+        } else {
+            emptyList()
+        }
+
         try {
-            val result = session.completion(
-                mapOf(
-                    "prompt" to formattedPrompt,
-                    "temperature" to safeTemp,
-                    "top_p" to settings.topP.coerceIn(0.05, 1.0),
-                    "top_k" to effectiveTopK,
-                    "n_predict" to nPredict,
-                    "n_threads" to lastThreads,
-                    "penalty_last_n" to penaltyWindow,
-                    "penalty_repeat" to 1.1,
-                    "emit_partial_completion" to true,
-                    "stop" to stopTokens
-                )
+            val completionParams = mutableMapOf<String, Any>(
+                "prompt" to formattedPrompt,
+                "temperature" to safeTemp,
+                "top_p" to settings.topP.coerceIn(0.05, 1.0),
+                "top_k" to effectiveTopK,
+                "n_predict" to nPredict,
+                "n_threads" to lastThreads,
+                "penalty_last_n" to penaltyWindow,
+                "penalty_repeat" to 1.1,
+                "emit_partial_completion" to true,
+                "stop" to stopTokens
             )
+            if (imageFds.isNotEmpty()) {
+                completionParams["image_fds"] = imageFds
+            }
+            val result = session.completion(completionParams)
             if (memoryAborted.get()) {
                 throw IllegalStateException("Memory pressure reached critical threshold; generation halted safely.")
             }
@@ -500,6 +535,11 @@ class LlamaCppRunner internal constructor(
             recordDiagnostic("streamChat failed | elapsedMs=${System.currentTimeMillis() - startMs} | error=${t::class.java.simpleName}: ${t.message}", true)
             throw t
         } finally {
+            imageFdToClose?.let { fd ->
+                runCatching {
+                    ParcelFileDescriptor.adoptFd(fd).close()
+                }
+            }
             tokenSink.set(null)
             activeGenerating.set(false)
         }
@@ -910,6 +950,38 @@ class LlamaCppRunner internal constructor(
                         candidate.length() >= 1024L * 1024L &&
                         hasGgufMagicHeader(candidate)
                 }
+        }
+
+        /**
+         * Detects companion mmproj GGUF files in the same directory or models root.
+         */
+        fun findAvailableMmprojs(modelFile: File): List<File> {
+            val parent = modelFile.parentFile ?: return emptyList()
+            val inDir = parent.listFiles { file ->
+                file.isFile && file.name.endsWith(".gguf", ignoreCase = true) &&
+                    (file.name.contains("mmproj", ignoreCase = true) || file.name.contains("vision", ignoreCase = true))
+            }?.toList() ?: emptyList()
+            if (inDir.isNotEmpty()) return inDir
+
+            // Also check parent folder if model is in a subfolder
+            val grandParent = parent.parentFile ?: return emptyList()
+            return grandParent.listFiles { file ->
+                file.isFile && file.name.endsWith(".gguf", ignoreCase = true) &&
+                    file.name.contains("mmproj", ignoreCase = true)
+            }?.toList() ?: emptyList()
+        }
+
+        /**
+         * Selects the best matching mmproj file for a given GGUF model based on name stem matching.
+         */
+        fun findMatchingMmproj(modelFile: File): File? {
+            val candidates = findAvailableMmprojs(modelFile)
+            if (candidates.isEmpty()) return null
+            val modelStem = modelFile.nameWithoutExtension.lowercase()
+            return candidates.firstOrNull { cand ->
+                val candStem = cand.nameWithoutExtension.lowercase()
+                candStem.contains(modelStem) || modelStem.contains(candStem.replace("mmproj", "").trim('-', '_'))
+            } ?: candidates.firstOrNull()
         }
     }
 }

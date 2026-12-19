@@ -10,6 +10,7 @@ import com.example.hardware.InferenceBackendCapability
 import com.example.hardware.ModelCompatibilityManager
 import com.example.hardware.ModelSpecForCompatibility
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -153,7 +154,8 @@ class LiteRtLmInferenceEngine(
     suspend fun loadModel(
         model: DownloadedModelEntity,
         settings: InferenceSamplerSettings = currentSettings,
-        preferredBackend: InferenceBackendCapability? = null
+        preferredBackend: InferenceBackendCapability? = null,
+        mmprojFile: File? = null
     ): Result<InferenceBackendCapability> {
         // Cancel any stuck/in-flight generation IMMEDIATELY off the engine thread so load never stalls
         if (_state.value.isGenerating) {
@@ -286,7 +288,8 @@ class LiteRtLmInferenceEngine(
                         settings = settings.copy(contextLength = effectiveCtx),
                         hardware = snapshot,
                         architectureHint = "${model.architecture} ${model.displayName}",
-                        expectedFileSizeBytes = model.fileSizeBytes
+                        expectedFileSizeBytes = model.fileSizeBytes,
+                        mmprojFile = mmprojFile
                     )
                     return@withContext llamaRes.fold(
                         onSuccess = {
@@ -529,6 +532,7 @@ class LiteRtLmInferenceEngine(
     fun generateStreaming(
         prompt: String,
         settings: InferenceSamplerSettings = currentSettings,
+        imageFile: File? = null,
         generationTimeoutMs: Long = DEFAULT_GENERATION_TIMEOUT_MS,
         firstTokenTimeoutMs: Long = DEFAULT_FIRST_TOKEN_TIMEOUT_MS
     ): Flow<String> = channelFlow {
@@ -612,6 +616,7 @@ class LiteRtLmInferenceEngine(
                             settings = settings,
                             hardware = snapshot,
                             isMemoryCritical = { hardwareDetector.isMemoryCritical() },
+                            imageFile = imageFile,
                             onDelta = { delta -> recordDelta(delta) }
                         )
                     }
@@ -619,6 +624,7 @@ class LiteRtLmInferenceEngine(
                     streamLiteRtWithTemplateFallback(
                         prompt = prompt,
                         settings = settings,
+                        imageFile = imageFile,
                         onDelta = { delta -> recordDelta(delta) }
                     )
                 }
@@ -699,17 +705,18 @@ class LiteRtLmInferenceEngine(
     private suspend fun streamLiteRtWithTemplateFallback(
         prompt: String,
         settings: InferenceSamplerSettings,
+        imageFile: File? = null,
         onDelta: (String) -> Unit
     ) {
         if (useRawSessionMode) {
-            streamViaLiteRtRawSession(prompt, settings, onDelta)
+            streamViaLiteRtRawSession(prompt, settings, imageFile, onDelta)
             return
         }
 
         val activeConv = withContext(engineDispatcher) { conversation }
         if (activeConv == null) {
             useRawSessionMode = true
-            streamViaLiteRtRawSession(prompt, settings, onDelta)
+            streamViaLiteRtRawSession(prompt, settings, imageFile, onDelta)
             return
         }
 
@@ -717,7 +724,16 @@ class LiteRtLmInferenceEngine(
         val replyBuilder = StringBuilder()
         try {
             withContext(Dispatchers.IO) {
-                activeConv.sendMessageAsync(prompt).collect { chunk ->
+                val flow = if (imageFile != null && imageFile.exists()) {
+                    val contents = Contents.of(
+                        Content.Text(prompt),
+                        Content.ImageFile(imageFile.absolutePath)
+                    )
+                    activeConv.sendMessageAsync(contents)
+                } else {
+                    activeConv.sendMessageAsync(prompt)
+                }
+                flow.collect { chunk ->
                     if (cancelRequested.get()) {
                         runCatching { activeConv.cancelProcess() }
                         throw CancellationException("Generation cancelled")
@@ -740,7 +756,7 @@ class LiteRtLmInferenceEngine(
                 withContext(engineDispatcher) {
                     closeChatConversationLocked()
                 }
-                streamViaLiteRtRawSession(prompt, settings, onDelta)
+                streamViaLiteRtRawSession(prompt, settings, imageFile, onDelta)
                 return
             }
             val parsed = ThinkTagParser.parse(replyBuilder.toString())
@@ -758,7 +774,7 @@ class LiteRtLmInferenceEngine(
                 withContext(engineDispatcher) {
                     closeChatConversationLocked()
                 }
-                streamViaLiteRtRawSession(prompt, settings, onDelta)
+                streamViaLiteRtRawSession(prompt, settings, imageFile, onDelta)
             } else {
                 throw t
             }
@@ -768,6 +784,7 @@ class LiteRtLmInferenceEngine(
     private suspend fun streamViaLiteRtRawSession(
         prompt: String,
         settings: InferenceSamplerSettings,
+        imageFile: File? = null,
         onDelta: (String) -> Unit
     ) {
         val eng = withContext(engineDispatcher) { engine }
@@ -793,8 +810,12 @@ class LiteRtLmInferenceEngine(
             activeRawSession = session
 
             try {
+                val inputList = mutableListOf<InputData>(InputData.Text(formattedPrompt))
+                if (imageFile != null && imageFile.exists()) {
+                    inputList.add(InputData.Image(imageFile.readBytes()))
+                }
                 session.generateContentStream(
-                    listOf(InputData.Text(formattedPrompt)),
+                    inputList,
                     object : ResponseCallback {
                         override fun onNext(response: String) {
                             if (cancelRequested.get()) {

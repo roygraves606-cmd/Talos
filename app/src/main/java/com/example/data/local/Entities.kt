@@ -100,5 +100,6 @@ data class ChatMessageEntity(
     val tokenCount: Int = 0,
     val inferenceMs: Long = 0L,
     val isHidden: Boolean = false,
+    val imagePath: String? = null,
     val createdAtMs: Long = System.currentTimeMillis()
 )

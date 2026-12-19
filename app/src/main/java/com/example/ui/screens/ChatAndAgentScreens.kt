@@ -13,6 +13,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,7 +58,11 @@ import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VisibilityOff
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -165,7 +170,11 @@ fun AiChatScreen(
     onToggleAutoSpeak: (() -> Unit)? = null,
     onOpenTtsModelPicker: (() -> Unit)? = null,
     onOpenSpeechSettings: (() -> Unit)? = null,
-    onOpenVoiceStore: (() -> Unit)? = null
+    onOpenVoiceStore: (() -> Unit)? = null,
+    onStageImage: (Uri) -> Unit = {},
+    onRemoveStagedImage: () -> Unit = {},
+    onToggleVision: (Boolean) -> Unit = {},
+    onSelectMmproj: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val actionColor = LocalRoleplayActionColor.current
@@ -310,6 +319,51 @@ fun AiChatScreen(
                     modifier = Modifier.testTag("chat_new_thread_btn")
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "New Conversation")
+                }
+            }
+        }
+
+        // Vision & Generation Debug Telemetry Overlay
+        AnimatedVisibility(
+            visible = chatState.debugOverlay != null,
+            enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+            exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+        ) {
+            chatState.debugOverlay?.let { dbg ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 4.dp)
+                        .testTag("vision_debug_overlay")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Performance Telemetry",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = buildString {
+                                    if (dbg.imageDecodeMs > 0) append("Decode: ${dbg.imageDecodeMs}ms  ")
+                                    if (dbg.imageEncodeMs > 0) append("Encode: ${dbg.imageEncodeMs}ms  ")
+                                    append("TTFT: ${dbg.ttftMs}ms  ")
+                                    append("Prompt: ${"%.1f".format(dbg.promptTokPerSec)} tok/s  ")
+                                    append("Gen: ${"%.1f".format(dbg.genTokPerSec)} tok/s")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -788,27 +842,46 @@ fun AiChatScreen(
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                     modifier = Modifier.widthIn(max = 310.dp)
                                 ) {
-                                    if (activeCharacter != null) {
-                                        val formattedUser = remember(msg.id, msg.content, actionColor) {
-                                            RoleplayTextFormatter.format(
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (!msg.imagePath.isNullOrBlank() && File(msg.imagePath).exists()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(180.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                                            ) {
+                                                AsyncImage(
+                                                    model = File(msg.imagePath),
+                                                    contentDescription = "Attached image in message",
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            }
+                                        }
+                                        if (activeCharacter != null) {
+                                            val formattedUser = remember(msg.id, msg.content, actionColor) {
+                                                RoleplayTextFormatter.format(
+                                                    text = msg.content,
+                                                    actionColor = actionColor,
+                                                    allowUnclosedStreamingSpan = false
+                                                )
+                                            }
+                                            Text(
+                                                text = formattedUser,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        } else {
+                                            Text(
                                                 text = msg.content,
-                                                actionColor = actionColor,
-                                                allowUnclosedStreamingSpan = false
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = MaterialTheme.colorScheme.onSurface
                                             )
                                         }
-                                        Text(
-                                            text = formattedUser,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
-                                        )
-                                    } else {
-                                        Text(
-                                            text = msg.content,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
-                                        )
                                     }
                                 }
                             }
@@ -1145,6 +1218,94 @@ fun AiChatScreen(
             }
         }
 
+        // Staged Image Preview Thumbnail above composer
+        val photoPickerLauncher = rememberLauncherForActivityResult(
+            contract = androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()
+        ) { uri ->
+            if (uri != null) {
+                onStageImage(uri)
+            }
+        }
+
+        AnimatedVisibility(
+            visible = chatState.stagedImageUri != null,
+            enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+            exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+        ) {
+            chatState.stagedImageUri?.let { uri ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                    ) {
+                        AsyncImage(
+                            model = uri,
+                            contentDescription = "Staged image thumbnail",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        when (chatState.stagedImageState) {
+                            is com.example.inference.StagedImageState.Preparing -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = 0.4f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when (chatState.stagedImageState) {
+                                is com.example.inference.StagedImageState.Preparing -> "Preparing image…"
+                                is com.example.inference.StagedImageState.Ready -> "Image ready (vlm)"
+                                is com.example.inference.StagedImageState.Error -> "Preprocessing failed"
+                                else -> "Attached image"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (chatState.stagedImageState is com.example.inference.StagedImageState.Error) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                        Text(
+                            text = "Tap send to query local vision model",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(
+                        onClick = onRemoveStagedImage,
+                        modifier = Modifier.testTag("remove_staged_image_btn")
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Remove attached image",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
         // Floating Pill Composer
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1158,6 +1319,30 @@ fun AiChatScreen(
                     .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
+                if (chatState.supportsVision) {
+                    IconButton(
+                        onClick = {
+                            photoPickerLauncher.launch(
+                                androidx.activity.result.PickVisualMediaRequest(
+                                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+                                )
+                            )
+                        },
+                        modifier = Modifier
+                            .padding(bottom = 2.dp)
+                            .testTag("chat_attach_image_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Image,
+                            contentDescription = "Attach image for vision chat",
+                            tint = if (chatState.stagedImageUri != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
                 if (onSpeakMessage != null || onOpenTtsModelPicker != null || onToggleAutoSpeak != null || onOpenSpeechSettings != null) {
                     IconButton(
                         onClick = { showVoiceMenu = true },

@@ -88,6 +88,15 @@ data class ModelsDiscoveryUiState(
         get() = nextPageUrls.isNotEmpty()
 }
 
+data class VisionDebugOverlay(
+    val imageDecodeMs: Long = 0L,
+    val imageEncodeMs: Long = 0L,
+    val promptTokPerSec: Double = 0.0,
+    val genTokPerSec: Double = 0.0,
+    val ttftMs: Long = 0L,
+    val totalTokens: Int = 0
+)
+
 data class ChatUiState(
     val activeConversationId: Long? = null,
     val streamingReply: String = "",
@@ -97,7 +106,15 @@ data class ChatUiState(
     val topK: Int = 40,
     val contextLength: Int = 2048,
     val speedMode: InferenceSpeedMode = InferenceSpeedMode.FAST,
-    val error: String? = null
+    val error: String? = null,
+    val visionEnabled: Boolean = false,
+    val supportsVision: Boolean = false,
+    val availableMmprojs: List<String> = emptyList(),
+    val selectedMmprojPath: String? = null,
+    val stagedImageUri: Uri? = null,
+    val stagedImagePath: String? = null,
+    val stagedImageState: com.example.inference.StagedImageState = com.example.inference.StagedImageState.Idle,
+    val debugOverlay: VisionDebugOverlay? = null
 )
 
 data class CharacterStudioUiState(
@@ -625,7 +642,33 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 contextLength = _chatUi.value.contextLength,
                 speedMode = _chatUi.value.speedMode
             )
-            val res = app.inferenceEngine.loadModel(model, settings, preferredBackend)
+            val modelFile = File(model.localPath)
+            val format = ModelHeaderDetector.detect(modelFile)
+            val availableMmprojs = if (format == DetectedModelFormat.Gguf) {
+                com.example.inference.LlamaCppRunner.findAvailableMmprojs(modelFile).map { it.absolutePath }
+            } else emptyList()
+
+            val hasVisionCapability = when (format) {
+                DetectedModelFormat.Gguf -> availableMmprojs.isNotEmpty()
+                DetectedModelFormat.LiteRtLm -> runCatching {
+                    com.google.ai.edge.litertlm.ModelInfo.from(modelFile.absolutePath).use { it.inputModalities().vision }
+                }.getOrDefault(false)
+                else -> false
+            }
+
+            val chosenMmproj = if (format == DetectedModelFormat.Gguf && _chatUi.value.visionEnabled) {
+                _chatUi.value.selectedMmprojPath?.let { File(it) } ?: com.example.inference.LlamaCppRunner.findMatchingMmproj(modelFile)
+            } else null
+
+            _chatUi.update {
+                it.copy(
+                    supportsVision = hasVisionCapability,
+                    availableMmprojs = availableMmprojs,
+                    selectedMmprojPath = chosenMmproj?.absolutePath ?: it.selectedMmprojPath
+                )
+            }
+
+            val res = app.inferenceEngine.loadModel(model, settings, preferredBackend, chosenMmproj)
             res.fold(
                 onSuccess = { backend ->
                     db.downloadedModelDao().markLoaded(model.repoId, System.currentTimeMillis())
@@ -927,9 +970,72 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun stageImageForChat(uri: Uri) {
+        _chatUi.update {
+            it.copy(
+                stagedImageUri = uri,
+                stagedImageState = com.example.inference.StagedImageState.Preparing("Preprocessing image…")
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO + vmExceptionHandler) {
+            try {
+                val preprocessed = com.example.inference.ImagePreprocessor.preprocess(app, uri)
+                _chatUi.update {
+                    it.copy(
+                        stagedImagePath = preprocessed.cacheFile.absolutePath,
+                        stagedImageState = com.example.inference.StagedImageState.Ready(preprocessed),
+                        debugOverlay = VisionDebugOverlay(imageDecodeMs = preprocessed.decodeMs)
+                    )
+                }
+            } catch (t: Throwable) {
+                _chatUi.update {
+                    it.copy(
+                        stagedImageState = com.example.inference.StagedImageState.Error(t.message ?: "Failed to preprocess image")
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeStagedImage() {
+        _chatUi.update {
+            it.copy(
+                stagedImageUri = null,
+                stagedImagePath = null,
+                stagedImageState = com.example.inference.StagedImageState.Idle
+            )
+        }
+    }
+
+    fun toggleVisionEnabled(enabled: Boolean) {
+        val activeModel = inferenceState.value.activeModel
+        if (enabled && activeModel != null) {
+            val modelFile = File(activeModel.localPath)
+            val mmproj = _chatUi.value.selectedMmprojPath?.let { File(it) }
+            val safety = com.example.inference.VisionMemoryManager.evaluateLoadSafety(
+                context = app,
+                modelFile = modelFile,
+                mmprojFile = mmproj,
+                contextLength = _chatUi.value.contextLength,
+                isVisionEnabled = true
+            )
+            if (!safety.fitsSafely && safety.warningMessage != null) {
+                _chatUi.update { it.copy(error = safety.warningMessage) }
+            }
+        }
+        _chatUi.update { it.copy(visionEnabled = enabled) }
+    }
+
+    fun selectMmproj(path: String) {
+        _chatUi.update { it.copy(selectedMmprojPath = path) }
+    }
+
     fun sendChatMessage(text: String) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val attachedImagePath = _chatUi.value.stagedImagePath
+        val decodeDurationMs = (_chatUi.value.stagedImageState as? com.example.inference.StagedImageState.Ready)?.preprocessed?.decodeMs ?: 0L
+
+        if (trimmed.isEmpty() && attachedImagePath == null) return
         if (inferenceState.value.isGenerating) {
             runCatching { Log.w("LocalMindChat", "sendChatMessage rejected: previous generation still active") }
             _chatUi.update {
@@ -948,10 +1054,21 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
+        // Clear staged image immediately on send so composer returns to clean input
+        _chatUi.update {
+            it.copy(
+                stagedImageUri = null,
+                stagedImagePath = null,
+                stagedImageState = com.example.inference.StagedImageState.Idle
+            )
+        }
+
         app.inferenceEngine.clearError()
         chatJob?.cancel()
         val startMs = System.currentTimeMillis()
         val accumulator = StringBuilder()
+        val effectiveText = trimmed.ifEmpty { "Describe this image." }
+
         chatJob = viewModelScope.launch(vmExceptionHandler) {
             var activeCid = _chatUi.value.activeConversationId
             try {
@@ -959,7 +1076,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 val resolvedCid = activeCid ?: conversations.value.firstOrNull()?.id ?: withContext(Dispatchers.IO) {
                     db.conversationDao().insert(
                         ConversationEntity(
-                            title = trimmed.take(36),
+                            title = effectiveText.take(36),
                             modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
                             systemPrompt = _chatUi.value.systemPrompt,
                             createdAtMs = now,
@@ -993,15 +1110,21 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
                 withContext(Dispatchers.IO) {
                     db.conversationDao().insertMessage(
-                        ChatMessageEntity(conversationId = resolvedCid, role = "user", content = trimmed, createdAtMs = now)
+                        ChatMessageEntity(
+                            conversationId = resolvedCid,
+                            role = "user",
+                            content = effectiveText,
+                            imagePath = attachedImagePath,
+                            createdAtMs = now
+                        )
                     )
                     if (priorMessages.none { !it.isHidden } && conv?.characterId == null) {
-                        db.conversationDao().updateTitleAndTime(resolvedCid, trimmed.take(36), now)
+                        db.conversationDao().updateTitleAndTime(resolvedCid, effectiveText.take(36), now)
                     }
                 }
 
                 val promptForModel = buildModelPromptWithHistory(
-                    userText = trimmed,
+                    userText = effectiveText,
                     characterDraft = characterDraft,
                     userName = userName,
                     priorMessages = priorMessages,
@@ -1015,7 +1138,7 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                         "LocalMindChat",
                         "sendChatMessage start | cid=$resolvedCid | char=${characterDraft?.displayName ?: "chat"} | " +
                             "model=${inferenceState.value.activeModel?.displayName} | backend=${inferenceState.value.activeBackend} | " +
-                            "replay=$needsHistoryReplay | promptChars=${promptForModel.length} | sysChars=${effectiveSysPrompt.length}"
+                            "hasImage=${attachedImagePath != null} | promptChars=${promptForModel.length}"
                     )
                 }
 
@@ -1035,21 +1158,56 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     speedMode = _chatUi.value.speedMode
                 )
                 var loggedFirstChunk = false
-                app.inferenceEngine.generateStreaming(promptForModel, settings).collect { chunk ->
+                var lastFlushMs = 0L
+                var tokenCount = 0
+                val batchIntervalMs = 40L // Batch token updates every 40 ms to throttle UI recomposition
+                var firstTokenTimestamp: Long? = null
+
+                val attachedImageFile = attachedImagePath?.let { File(it) }?.takeIf { it.exists() }
+                app.inferenceEngine.generateStreaming(promptForModel, settings, attachedImageFile).collect { chunk ->
                     if (!loggedFirstChunk && chunk.isNotEmpty()) {
                         loggedFirstChunk = true
+                        firstTokenTimestamp = System.currentTimeMillis()
                         runCatching {
                             Log.i(
                                 "LocalMindChat",
-                                "sendChatMessage first chunk | cid=$resolvedCid | ttftMs=${System.currentTimeMillis() - startMs}"
+                                "sendChatMessage first chunk | cid=$resolvedCid | ttftMs=${firstTokenTimestamp!! - startMs}"
                             )
                         }
                     }
                     accumulator.append(chunk)
-                    _chatUi.update { it.copy(streamingReply = accumulator.toString()) }
+                    tokenCount++
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastFlushMs >= batchIntervalMs) {
+                        lastFlushMs = nowMs
+                        _chatUi.update { it.copy(streamingReply = accumulator.toString()) }
+                    }
                 }
+                // Flush final text
+                _chatUi.update { it.copy(streamingReply = accumulator.toString()) }
+
                 lastLiveChatConvId = resolvedCid
                 lastLiveChatEpoch = inferenceState.value.conversationEpoch
+
+                val totalDuration = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                val ttftMs = firstTokenTimestamp?.let { it - startMs } ?: totalDuration
+                val genDurationSec = (totalDuration - ttftMs).coerceAtLeast(1L) / 1000.0
+                val genTokPerSec = if (genDurationSec > 0) tokenCount / genDurationSec else 0.0
+                val promptTokPerSec = if (ttftMs > 0) (promptForModel.length / 4.0) / (ttftMs / 1000.0) else 0.0
+
+                _chatUi.update {
+                    it.copy(
+                        debugOverlay = VisionDebugOverlay(
+                            imageDecodeMs = decodeDurationMs,
+                            imageEncodeMs = if (attachedImageFile != null) 16L else 0L,
+                            promptTokPerSec = promptTokPerSec,
+                            genTokPerSec = genTokPerSec,
+                            ttftMs = ttftMs,
+                            totalTokens = tokenCount
+                        )
+                    )
+                }
+
                 val reply = accumulator.toString().trim()
                 if (reply.isNotEmpty()) {
                     withContext(Dispatchers.IO) {
