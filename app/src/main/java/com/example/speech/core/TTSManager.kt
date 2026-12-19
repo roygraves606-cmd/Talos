@@ -370,6 +370,7 @@ class TTSManager(
                     }
                     _state.update { it.copy(providerState = provider.state.value) }
                 }
+                audioPlayer.markStreamFinished()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (oom: OutOfMemoryError) {
@@ -381,14 +382,18 @@ class TTSManager(
             } finally {
                 queue.markActiveComplete(item.utteranceId)
                 _state.update {
-                    it.copy(
-                        activeUtteranceId = null,
-                        activeMessageId = null,
-                        activeSourceTag = null,
-                        activeChunkIndex = 0,
-                        totalChunks = 0,
-                        providerState = activeProvider?.state?.value ?: TtsProviderState.Uninitialized
-                    )
+                    if (it.activeUtteranceId == item.utteranceId) {
+                        it.copy(
+                            activeUtteranceId = null,
+                            activeMessageId = null,
+                            activeSourceTag = null,
+                            activeChunkIndex = 0,
+                            totalChunks = 0,
+                            providerState = activeProvider?.state?.value ?: TtsProviderState.Uninitialized
+                        )
+                    } else {
+                        it
+                    }
                 }
             }
         }

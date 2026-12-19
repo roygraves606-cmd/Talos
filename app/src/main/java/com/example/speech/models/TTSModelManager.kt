@@ -69,11 +69,11 @@ class TTSModelManager(
         }
         val langs = languagesCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         val accents = accentsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        val compatStatus = if (offlineReady) TtsCompatibilityStatus.CAUTION else TtsCompatibilityStatus.INCOMPATIBLE
+        val compatStatus = if (offlineReady) TtsCompatibilityStatus.COMPATIBLE else TtsCompatibilityStatus.INCOMPATIBLE
         val compatReason = if (offlineReady) {
-            "Files stored privately offline. Runtime synthesis adapter activates in Phase 5."
+            "Verified offline files stored in private storage. Tap Use / Load to activate runtime."
         } else {
-            "Installed files failed verification — tap Re-verify or uninstall."
+            "Installed files failed verification — tap Verify SHA-256 or Remove."
         }
 
         return TTSModelMetadata(

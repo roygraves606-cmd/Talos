@@ -104,6 +104,8 @@ fun VoiceStoreScreen(
     onModelClick: (TTSModelMetadata) -> Unit = {},
     onOpenDetails: ((TTSModelMetadata) -> Unit)? = null,
     onOpenSpeechSettings: (() -> Unit)? = null,
+    onSelectModel: ((TTSModelMetadata) -> Unit)? = null,
+    onOpenModelPicker: (() -> Unit)? = null,
     discoveryState: TtsDiscoveryUiState? = null,
     downloadTasks: List<TtsDownloadTaskEntity> = emptyList(),
     onSearchQueryChange: (String) -> Unit = {},
@@ -154,7 +156,8 @@ fun VoiceStoreScreen(
                     discoveryCount = models.count {
                         it.verificationStatus == TtsMetadataVerificationStatus.UNVERIFIED_DISCOVERY
                     },
-                    onOpenSpeechSettings = onOpenSpeechSettings
+                    onOpenSpeechSettings = onOpenSpeechSettings,
+                    onOpenModelPicker = onOpenModelPicker
                 )
             }
 
@@ -273,6 +276,7 @@ fun VoiceStoreScreen(
                         onCheckSystemTts = onCheckAndActivateAndroidTts,
                         onPreviewSystemTts = onPreviewAndroidTts,
                         onStopPlayback = onStopPlayback,
+                        onSelectModel = onSelectModel,
                         onPauseDownload = onPauseDownload,
                         onResumeDownload = onResumeDownload,
                         onCancelDownload = onCancelDownload,
@@ -332,7 +336,7 @@ fun VoiceStoreScreen(
                     MetadataKeyValueRow("Est. RAM", TtsMetadataFormatter.formatRamOrUnknown(pending.estimatedRamBytes))
                     MetadataKeyValueRow("License", TtsMetadataFormatter.formatLicenseOrUnknown(pending.license))
                     Text(
-                        text = "Live Hugging Face repository search, file inspection, SHA-256 verification, and private downloads will connect to these categories in Phase 4.",
+                        text = "Tap Search HF below to search live Hugging Face repositories for this category with file inspection, SHA-256 verification, and offline installation.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -381,7 +385,8 @@ private fun VoiceStoreHeaderCard(
     isCheckingSystemTts: Boolean,
     installedCount: Int,
     discoveryCount: Int,
-    onOpenSpeechSettings: (() -> Unit)? = null
+    onOpenSpeechSettings: (() -> Unit)? = null,
+    onOpenModelPicker: (() -> Unit)? = null
 ) {
     val activeReady = ttsState.providerState is TtsProviderState.Ready || ttsState.isSpeaking
     val statusLabel = when {
@@ -426,7 +431,7 @@ private fun VoiceStoreHeaderCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Tune,
-                                contentDescription = "Speech settings",
+                                contentDescription = "AI Speech settings",
                                 tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
@@ -446,6 +451,41 @@ private fun VoiceStoreHeaderCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            if (onOpenModelPicker != null || onOpenSpeechSettings != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (onOpenModelPicker != null) {
+                        OutlinedButton(
+                            onClick = onOpenModelPicker,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("voice_store_pick_model_btn")
+                        ) {
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Pick TTS Model", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (onOpenSpeechSettings != null) {
+                        OutlinedButton(
+                            onClick = onOpenSpeechSettings,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("voice_store_speech_settings_pill")
+                        ) {
+                            Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("AI Speech", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -461,6 +501,7 @@ private fun VoiceStoreModelCard(
     onCheckSystemTts: () -> Unit,
     onPreviewSystemTts: () -> Unit,
     onStopPlayback: () -> Unit,
+    onSelectModel: ((TTSModelMetadata) -> Unit)? = null,
     onPauseDownload: (String) -> Unit,
     onResumeDownload: (String) -> Unit,
     onCancelDownload: (String) -> Unit,
@@ -698,6 +739,16 @@ private fun VoiceStoreModelCard(
                             Spacer(Modifier.width(6.dp))
                             Text("Stop", maxLines = 1)
                         }
+                    } else if (onSelectModel != null && model.installState == TtsModelInstallState.BUILT_IN_READY) {
+                        Button(
+                            onClick = { onSelectModel(model) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tts_activate_btn_${model.id}")
+                        ) {
+                            Text("Use Android Voices", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     } else if (model.isInstalledOrReady) {
                         Button(
                             onClick = onPreviewSystemTts,
@@ -759,25 +810,47 @@ private fun VoiceStoreModelCard(
                         model.installState == TtsModelInstallState.ACTIVE
                     )
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { onReverifyModel(model.id) },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.weight(1f).testTag("tts_verify_btn_${model.id}")
-                    ) {
-                        Text("Verify SHA-256", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onSelectModel != null) {
+                        Button(
+                            onClick = { onSelectModel(model) },
+                            enabled = model.installState != TtsModelInstallState.ACTIVE,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tts_activate_btn_${model.id}")
+                        ) {
+                            Text(
+                                text = if (model.installState == TtsModelInstallState.ACTIVE) {
+                                    "Active TTS Model"
+                                } else {
+                                    "Use This TTS Model"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                    OutlinedButton(
-                        onClick = { onUninstallModel(model.id) },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.weight(1f).testTag("tts_uninstall_btn_${model.id}")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Remove", maxLines = 1)
+                        OutlinedButton(
+                            onClick = { onReverifyModel(model.id) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.weight(1f).testTag("tts_verify_btn_${model.id}")
+                        ) {
+                            Text("Verify SHA-256", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { onUninstallModel(model.id) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.weight(1f).testTag("tts_uninstall_btn_${model.id}")
+                        ) {
+                            Text("Remove", maxLines = 1)
+                        }
                     }
                 }
             }

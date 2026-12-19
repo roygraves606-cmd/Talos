@@ -210,6 +210,10 @@ class TtsModelDownloadWorker(
             return Result.failure(Data.Builder().putString(KEY_ERROR, verification.summary).build())
         }
 
+        val parsedOnnx = runCatching {
+            com.example.speech.providers.OnnxModelConfigParser.parseDirectory(installDir)
+        }.getOrNull()
+
         modelDao.upsert(
             InstalledTtsModelEntity(
                 id = task.modelId,
@@ -220,9 +224,9 @@ class TtsModelDownloadWorker(
                 installDirPath = installDir.absolutePath,
                 totalSizeBytes = verification.verifiedTotalBytes,
                 license = task.license,
-                languagesCsv = "",
+                languagesCsv = parsedOnnx?.languageTag.orEmpty(),
                 accentsCsv = "",
-                voiceCount = null,
+                voiceCount = parsedOnnx?.numSpeakers ?: parsedOnnx?.speakers?.size?.takeIf { it > 0 },
                 sha256AllVerified = verification.allChecksumsVerified,
                 sha256PartialVerified = verification.anyChecksumVerified,
                 manifestJson = task.manifestJson,

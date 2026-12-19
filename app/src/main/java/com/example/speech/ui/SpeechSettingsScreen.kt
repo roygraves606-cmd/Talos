@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -76,6 +77,9 @@ fun SpeechSettingsScreen(
     onTestSpeak: () -> Unit = {},
     onStopSpeak: () -> Unit = {},
     onResetDefaults: () -> Unit = {},
+    errorMessage: String? = null,
+    statusMessage: String? = null,
+    onDismissError: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val styleModeBadge = when {
@@ -141,11 +145,70 @@ fun SpeechSettingsScreen(
                 }
             }
 
+            if (!errorMessage.isNullOrBlank()) {
+                item(key = "speech_settings_error") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speech_settings_error_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            androidx.compose.material3.TextButton(
+                                onClick = onDismissError,
+                                modifier = Modifier.testTag("speech_settings_dismiss_error_btn")
+                            ) {
+                                Text("Dismiss")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!statusMessage.isNullOrBlank()) {
+                item(key = "speech_settings_status") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speech_settings_status_banner")
+                    ) {
+                        Text(
+                            text = statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+
             item(key = "speech_settings_engine") {
                 SettingsCardSurface(title = "Model & Voice") {
                     PickerRow(
                         label = "Active TTS Model",
                         value = activeModelName,
+                        subtitle = "Tap to choose built-in Android or downloaded TTS models",
                         onClick = onOpenModelPicker,
                         tag = "speech_settings_model_row"
                     )
@@ -153,6 +216,7 @@ fun SpeechSettingsScreen(
                     PickerRow(
                         label = "Speaker / Voice",
                         value = activeVoiceName,
+                        subtitle = "Tap to choose voice speaker for active model",
                         onClick = onOpenVoicePicker,
                         tag = "speech_settings_voice_row"
                     )
@@ -342,6 +406,7 @@ private fun SettingsCardSurface(
 private fun PickerRow(
     label: String,
     value: String,
+    subtitle: String? = null,
     onClick: () -> Unit,
     tag: String
 ) {
@@ -368,6 +433,15 @@ private fun PickerRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         Icon(
             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,

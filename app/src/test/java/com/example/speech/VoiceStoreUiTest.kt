@@ -159,7 +159,7 @@ class VoiceStoreUiTest {
             .performScrollToNode(hasTestTag("tts_model_card_${TTSModelCatalog.ID_KOKORO}"))
         composeRule.onNodeWithTag("tts_model_card_${TTSModelCatalog.ID_KOKORO}").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Phase 4", substring = true).assertExists()
+        composeRule.onNodeWithText("Hugging Face", substring = true).assertExists()
         composeRule.onNodeWithText("Close").performClick()
 
         // All filter shows the downloading card with percentage progress

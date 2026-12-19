@@ -42,6 +42,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Memory
@@ -108,8 +109,10 @@ import com.example.documents.OpenFileOutcome
 import com.example.documents.WorkspaceDownloadHelper
 import com.example.hardware.ModelCompatibilityManager
 import com.example.inference.InferenceRuntimeState
+import com.example.speech.models.TTSModelCatalog
 import com.example.speech.ui.ModelDetailsScreen
 import com.example.speech.ui.SpeechSettingsScreen
+import com.example.speech.ui.TtsModelPickerDialog
 import com.example.speech.ui.TtsViewModel
 import com.example.speech.ui.VoiceSelectorScreen
 import com.example.speech.ui.VoiceStoreScreen
@@ -152,6 +155,7 @@ private val WORKSTATION_DESTINATIONS = listOf(
     NavDestinationItem(CharactersRoute, "Characters", "Chars", Icons.Default.Person, "nav_characters", true),
     NavDestinationItem(ModelsRoute, "Models", "Models", Icons.Default.DeveloperBoard, "nav_models", true),
     NavDestinationItem(VoiceStoreRoute, "Voices Store", "Voices", Icons.Default.RecordVoiceOver, "nav_voices", false),
+    NavDestinationItem(SpeechSettingsRoute, "AI Speech", "Speech", Icons.Default.GraphicEq, "nav_speech", false),
     NavDestinationItem(FilesRoute, "Files", "Files", Icons.Default.Folder, "nav_files", false),
     NavDestinationItem(DeviceMonitorRoute, "Device Monitor", "Device", Icons.Default.Memory, "nav_device", false),
     NavDestinationItem(SettingsRoute, "Settings", "Settings", Icons.Default.Settings, "nav_settings", false)
@@ -284,6 +288,7 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
     }?.label ?: "LocalMind AI"
 
     var hideLoadingPopup by remember { mutableStateOf(false) }
+    var showTtsModelPicker by remember { mutableStateOf(false) }
     LaunchedEffect(inferenceState.isLoading) {
         if (inferenceState.isLoading) {
             hideLoadingPopup = false
@@ -404,6 +409,12 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                 actions = {
                                     if (!useRail) {
                                         IconButton(
+                                            onClick = { navigateTo(SpeechSettingsRoute) },
+                                            modifier = Modifier.testTag("top_speech_btn")
+                                        ) {
+                                            Icon(Icons.Default.RecordVoiceOver, contentDescription = "AI Speech")
+                                        }
+                                        IconButton(
                                             onClick = { navigateTo(FilesRoute) },
                                             modifier = Modifier.testTag("top_files_btn")
                                         ) {
@@ -486,6 +497,14 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                         composable<AiChatRoute> {
                             val chatTtsState = ttsViewModel?.chatTtsState?.collectAsStateWithLifecycle()?.value
                                 ?: com.example.speech.ui.ChatTtsPlaybackState()
+                            val ttsModels = ttsViewModel?.catalogModels?.collectAsStateWithLifecycle()?.value.orEmpty()
+                            val ttsState = ttsViewModel?.ttsState?.collectAsStateWithLifecycle()?.value
+                            val speechPrefs = ttsViewModel?.speechPreferences?.collectAsStateWithLifecycle()?.value
+                            val activeTtsId = ttsState?.activeProviderId
+                                ?: speechPrefs?.selectedModelId
+                                ?: TTSModelCatalog.ID_ANDROID_SYSTEM
+                            val activeTtsName = ttsModels.firstOrNull { it.id == activeTtsId }?.displayName
+                                ?: "Android Voices"
                             AiChatScreen(
                                 chatState = chatUi,
                                 conversations = conversations,
@@ -526,7 +545,14 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                 onAutoSpeakReplyCompleted = { messageId, text ->
                                     ttsViewModel?.onAssistantReplyCompleted(messageId, text)
                                 },
-                                onTtsConversationChanged = { ttsViewModel?.onChatConversationChanged() }
+                                onTtsConversationChanged = { ttsViewModel?.onChatConversationChanged() },
+                                activeTtsModelName = activeTtsName,
+                                onToggleAutoSpeak = ttsViewModel?.let { vm ->
+                                    { vm.setAutoSpeakEnabled(!(speechPrefs?.autoSpeak ?: false)) }
+                                },
+                                onOpenTtsModelPicker = ttsViewModel?.let { { showTtsModelPicker = true } },
+                                onOpenSpeechSettings = ttsViewModel?.let { { navigateTo(SpeechSettingsRoute) } },
+                                onOpenVoiceStore = ttsViewModel?.let { { navigateTo(VoiceStoreRoute) } }
                             )
                         }
                         composable<CharactersRoute> {
@@ -610,7 +636,9 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                     onStopPlayback = ttsViewModel::stopPlayback,
                                     onDismissError = ttsViewModel::dismissError,
                                     onOpenDetails = { model -> navController.navigate(TtsModelDetailsRoute(model.id)) },
-                                    onOpenSpeechSettings = { navController.navigate(SpeechSettingsRoute) },
+                                    onOpenSpeechSettings = { navigateTo(SpeechSettingsRoute) },
+                                    onSelectModel = { model -> ttsViewModel.selectAndActivateModel(model.id) },
+                                    onOpenModelPicker = { showTtsModelPicker = true },
                                     discoveryState = discoveryState,
                                     downloadTasks = downloadTasks,
                                     onSearchQueryChange = ttsViewModel::updateSearchQuery,
@@ -697,23 +725,21 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                 val voiceModels by ttsViewModel.catalogModels.collectAsStateWithLifecycle()
                                 val ttsState by ttsViewModel.ttsState.collectAsStateWithLifecycle()
                                 val voicesByModel by ttsViewModel.voicesByModel.collectAsStateWithLifecycle()
-                                val activeModelId = ttsState.activeProviderId ?: prefs.selectedModelId
+                                val discoveryState by ttsViewModel.discoveryState.collectAsStateWithLifecycle()
+                                val activeModelId = ttsState.activeProviderId
+                                    ?: prefs.selectedModelId
+                                    ?: TTSModelCatalog.ID_ANDROID_SYSTEM
                                 val activeModel = voiceModels.firstOrNull { it.id == activeModelId }
-                                val activeVoice = activeModelId?.let { mid ->
-                                    voicesByModel[mid]?.firstOrNull { it.id == prefs.selectedVoiceId }
-                                }
+                                val activeVoice = voicesByModel[activeModelId]?.firstOrNull { it.id == prefs.selectedVoiceId }
                                 SpeechSettingsScreen(
                                     preferences = prefs,
-                                    activeModelName = activeModel?.displayName ?: "Not selected",
+                                    activeModelName = activeModel?.displayName ?: "Android System Voices",
                                     activeVoiceName = activeVoice?.displayName ?: (prefs.selectedVoiceId ?: "Default"),
                                     capabilities = ttsState.capabilities,
                                     isSpeaking = ttsState.isSpeaking,
                                     onBack = { navController.popBackStack() },
-                                    onOpenModelPicker = { navController.popBackStack() },
-                                    onOpenVoicePicker = {
-                                        val targetId = activeModelId ?: com.example.speech.models.TTSModelCatalog.ID_ANDROID_SYSTEM
-                                        navController.navigate(TtsVoiceSelectorRoute(targetId))
-                                    },
+                                    onOpenModelPicker = { showTtsModelPicker = true },
+                                    onOpenVoicePicker = { navController.navigate(TtsVoiceSelectorRoute(activeModelId)) },
                                     onLanguageChange = ttsViewModel::updateSpeechLanguage,
                                     onAccentChange = ttsViewModel::updateSpeechAccent,
                                     onSpeedChange = ttsViewModel::updateSpeechSpeed,
@@ -726,7 +752,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                     onSpeechStyleChange = ttsViewModel::updateSpeechStyle,
                                     onTestSpeak = ttsViewModel::previewAndroidTts,
                                     onStopSpeak = ttsViewModel::stopPlayback,
-                                    onResetDefaults = ttsViewModel::resetSpeechSettings
+                                    onResetDefaults = ttsViewModel::resetSpeechSettings,
+                                    errorMessage = discoveryState.errorMessage ?: ttsState.lastError,
+                                    statusMessage = discoveryState.statusMessage,
+                                    onDismissError = ttsViewModel::dismissError
                                 )
                             }
                         }
@@ -778,6 +807,24 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
             ModelLoadingPopup(
                 inferenceState = inferenceState,
                 onDismissToBackground = { hideLoadingPopup = true }
+            )
+        }
+
+        if (showTtsModelPicker && ttsViewModel != null) {
+            val pickerModels by ttsViewModel.catalogModels.collectAsStateWithLifecycle()
+            val pickerTtsState by ttsViewModel.ttsState.collectAsStateWithLifecycle()
+            val pickerPrefs by ttsViewModel.speechPreferences.collectAsStateWithLifecycle()
+            val pickerBusy by ttsViewModel.isActivatingModel.collectAsStateWithLifecycle()
+            TtsModelPickerDialog(
+                models = pickerModels,
+                activeModelId = pickerTtsState.activeProviderId ?: pickerPrefs.selectedModelId,
+                isBusy = pickerBusy,
+                onSelectModel = { selected ->
+                    ttsViewModel.selectAndActivateModel(selected.id)
+                    showTtsModelPicker = false
+                },
+                onOpenVoiceStore = { navigateTo(VoiceStoreRoute) },
+                onDismiss = { showTtsModelPicker = false }
             )
         }
     }

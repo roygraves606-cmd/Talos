@@ -101,6 +101,16 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+        viewModelScope.launch {
+            val savedPrefs = runCatching { speechPrefsRepo.preferencesFlow.first() }.getOrNull()
+            val savedModelId = savedPrefs?.selectedModelId
+                ?: runCatching {
+                    ttsModelManager.installedEntities.first().firstOrNull { it.isActive }?.id
+                }.getOrNull()
+            if (!savedModelId.isNullOrBlank() && ttsManager.getActiveProvider() == null) {
+                selectAndActivateModelSuspend(savedModelId)
+            }
+        }
     }
 
     private val _isCheckingSystemTts = MutableStateFlow(false)
@@ -184,33 +194,52 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     fun checkAndActivateAndroidTts() {
-        if (_isCheckingSystemTts.value) return
-        viewModelScope.launch {
-            _isCheckingSystemTts.value = true
-            try {
-                ttsManager.setProvider(androidTtsProvider)
-                refreshVoicesForModel(TTSModelCatalog.ID_ANDROID_SYSTEM)
-            } finally {
-                _isCheckingSystemTts.value = false
-            }
-        }
+        selectAndActivateModel(TTSModelCatalog.ID_ANDROID_SYSTEM)
     }
 
     fun activateModel(model: TTSModelMetadata) {
-        if (model.id == TTSModelCatalog.ID_ANDROID_SYSTEM) {
-            checkAndActivateAndroidTts()
-            return
-        }
+        selectAndActivateModel(model.id)
+    }
+
+    fun selectAndActivateModel(modelId: String) {
         if (_isActivatingModel.value) return
         viewModelScope.launch {
-            _isActivatingModel.value = true
-            try {
-                val installed = findInstalledEntity(model.id)
-                if (installed == null) {
-                    _discoveryState.value = _discoveryState.value.copy(
-                        errorMessage = "Model files are not installed locally."
+            selectAndActivateModelSuspend(modelId)
+        }
+    }
+
+    private suspend fun selectAndActivateModelSuspend(modelId: String): Result<Unit> {
+        val isAndroid = modelId == TTSModelCatalog.ID_ANDROID_SYSTEM
+        if (isAndroid) _isCheckingSystemTts.value = true
+        _isActivatingModel.value = true
+        return try {
+            if (isAndroid) {
+                val res = ttsManager.setProvider(androidTtsProvider)
+                if (res.isSuccess) {
+                    ttsModelManager.selectActiveModel(null)
+                    speechPrefsRepo.updateSelectedModel(TTSModelCatalog.ID_ANDROID_SYSTEM)
+                    val voices = voiceManager.listVoicesForModel(
+                        modelId = TTSModelCatalog.ID_ANDROID_SYSTEM,
+                        activeProvider = androidTtsProvider
                     )
-                    return@launch
+                    _voicesByModel.value = _voicesByModel.value + (TTSModelCatalog.ID_ANDROID_SYSTEM to voices)
+                    reconcileSelectedVoice(TTSModelCatalog.ID_ANDROID_SYSTEM, voices)
+                    _discoveryState.value = _discoveryState.value.copy(
+                        statusMessage = "Android System Voices ready offline.",
+                        errorMessage = null
+                    )
+                } else {
+                    _discoveryState.value = _discoveryState.value.copy(
+                        errorMessage = res.exceptionOrNull()?.message ?: "Offline Android voices unavailable."
+                    )
+                }
+                res
+            } else {
+                val installed = findInstalledEntity(modelId)
+                if (installed == null) {
+                    val msg = "Model files are not installed locally."
+                    _discoveryState.value = _discoveryState.value.copy(errorMessage = msg)
+                    return Result.failure(IllegalStateException(msg))
                 }
                 val runtimeKind = runCatching { TtsRuntimeKind.valueOf(installed.runtimeKindName) }
                     .getOrDefault(TtsRuntimeKind.ONNX_RUNTIME)
@@ -226,15 +255,27 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                         modelDirectoryPath = installed.installDirPath
                     )
                 }
-                val selectedVoice = voiceManager.getSelectedVoiceId(installed.id)
+                val existingVoice = voiceManager.getSelectedVoiceId(installed.id)
+                    ?: speechPreferences.value.selectedVoiceId
+                val estimatedRam = catalogModels.value.firstOrNull { it.id == installed.id }?.estimatedRamBytes
+                    ?: (installed.totalSizeBytes * 2L).takeIf { it > 0L }
+                    ?: 0L
                 val res = ttsManager.setProvider(
                     provider = provider,
                     modelDirectoryPath = installed.installDirPath,
-                    preferredVoiceId = selectedVoice,
-                    requiredRamBytes = model.estimatedRamBytes ?: 0L
+                    preferredVoiceId = existingVoice,
+                    requiredRamBytes = estimatedRam
                 )
                 if (res.isSuccess) {
                     ttsModelManager.selectActiveModel(installed.id)
+                    speechPrefsRepo.updateSelectedModel(installed.id)
+                    val voices = voiceManager.listVoicesForModel(
+                        modelId = installed.id,
+                        installedEntity = installed,
+                        activeProvider = provider
+                    )
+                    _voicesByModel.value = _voicesByModel.value + (installed.id to voices)
+                    reconcileSelectedVoice(installed.id, voices)
                     _discoveryState.value = _discoveryState.value.copy(
                         statusMessage = "${installed.displayName} loaded offline.",
                         errorMessage = null
@@ -244,15 +285,55 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                         errorMessage = res.exceptionOrNull()?.message ?: "Failed to load TTS runtime."
                     )
                 }
-                refreshVoicesForModel(installed.id)
-            } finally {
-                _isActivatingModel.value = false
+                res
             }
+        } finally {
+            if (isAndroid) _isCheckingSystemTts.value = false
+            _isActivatingModel.value = false
         }
+    }
+
+    private suspend fun reconcileSelectedVoice(modelId: String, voices: List<VoiceMetadata>) {
+        val currentPrefVoice = speechPreferences.value.selectedVoiceId
+        val validIds = voices.map { it.id }.toSet()
+        val chosen = when {
+            currentPrefVoice != null && currentPrefVoice in validIds -> currentPrefVoice
+            voiceManager.getSelectedVoiceId(modelId)?.let { it in validIds } == true ->
+                voiceManager.getSelectedVoiceId(modelId)
+            else -> voices.firstOrNull()?.id
+        }
+        if (chosen != null) {
+            voiceManager.selectVoice(modelId, chosen)
+            if (chosen != currentPrefVoice) {
+                speechPrefsRepo.updateSelectedVoice(chosen)
+            }
+        } else if (currentPrefVoice != null) {
+            speechPrefsRepo.updateSelectedVoice(null)
+        }
+    }
+
+    private suspend fun ensureActiveProviderReady(preferredModelId: String? = null): Result<Unit> {
+        val currentProvider = ttsManager.getActiveProvider()
+        val currentState = ttsManager.state.value.providerState
+        if (currentProvider != null && currentState is com.example.speech.core.TtsProviderState.Ready &&
+            (preferredModelId == null || currentProvider.id == preferredModelId)
+        ) {
+            return Result.success(Unit)
+        }
+        val targetModelId = preferredModelId
+            ?: speechPreferences.value.selectedModelId
+            ?: runCatching { ttsModelManager.installedEntities.first().firstOrNull { it.isActive }?.id }.getOrNull()
+            ?: TTSModelCatalog.ID_ANDROID_SYSTEM
+        return selectAndActivateModelSuspend(targetModelId)
     }
 
     fun refreshVoicesForModel(modelId: String) {
         viewModelScope.launch {
+            if (modelId == TTSModelCatalog.ID_ANDROID_SYSTEM &&
+                androidTtsProvider.state.value !is com.example.speech.core.TtsProviderState.Ready
+            ) {
+                ttsManager.setProvider(androidTtsProvider)
+            }
             val installed = if (modelId == TTSModelCatalog.ID_ANDROID_SYSTEM) null else findInstalledEntity(modelId)
             val voices = voiceManager.listVoicesForModel(
                 modelId = modelId,
@@ -275,40 +356,51 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun previewVoice(voice: VoiceMetadata) {
-        voiceManager.selectVoice(voice.modelId, voice.id)
-        val processed = SpeechStyleProcessor.process(
-            rawText = com.example.speech.voices.VoiceManager.DEFAULT_PREVIEW_TEXT,
-            preferences = speechPreferences.value,
-            capabilities = ttsManager.state.value.capabilities
-        )
-        ttsManager.speak(
-            text = processed.textForSpeech,
-            sourceTag = SpeechQueueItem.SOURCE_PREVIEW,
-            voiceId = voice.id,
-            languageTag = voice.languageTag.takeUnless { it == "und" },
-            speechRate = processed.effectiveRate,
-            pitch = processed.effectivePitch,
-            styleHint = processed.nativeStyleHint
-        )
+        viewModelScope.launch {
+            val ready = ensureActiveProviderReady(voice.modelId)
+            if (ready.isFailure) return@launch
+            voiceManager.selectVoice(voice.modelId, voice.id)
+            speechPrefsRepo.updateSelectedModel(voice.modelId)
+            speechPrefsRepo.updateSelectedVoice(voice.id)
+            val processed = SpeechStyleProcessor.process(
+                rawText = com.example.speech.voices.VoiceManager.DEFAULT_PREVIEW_TEXT,
+                preferences = speechPreferences.value,
+                capabilities = ttsManager.state.value.capabilities
+            )
+            ttsManager.speak(
+                text = processed.textForSpeech,
+                sourceTag = SpeechQueueItem.SOURCE_PREVIEW,
+                voiceId = voice.id,
+                languageTag = voice.languageTag.takeUnless { it == "und" },
+                speechRate = processed.effectiveRate,
+                pitch = processed.effectivePitch,
+                styleHint = processed.nativeStyleHint
+            )
+        }
     }
 
     fun previewAndroidTts() {
-        val prefs = speechPreferences.value
-        val selectedVoiceId = prefs.selectedVoiceId ?: voiceManager.getSelectedVoiceId(TTSModelCatalog.ID_ANDROID_SYSTEM)
-        val processed = SpeechStyleProcessor.process(
-            rawText = "Offline voices are ready on your device.",
-            preferences = prefs,
-            capabilities = ttsManager.state.value.capabilities
-        )
-        ttsManager.speak(
-            text = processed.textForSpeech,
-            sourceTag = SpeechQueueItem.SOURCE_PREVIEW,
-            voiceId = selectedVoiceId,
-            languageTag = prefs.languageTag.ifBlank { null },
-            speechRate = processed.effectiveRate,
-            pitch = processed.effectivePitch,
-            styleHint = processed.nativeStyleHint
-        )
+        viewModelScope.launch {
+            val ready = ensureActiveProviderReady()
+            if (ready.isFailure) return@launch
+            val prefs = speechPreferences.value
+            val activeId = ttsManager.state.value.activeProviderId ?: TTSModelCatalog.ID_ANDROID_SYSTEM
+            val selectedVoiceId = prefs.selectedVoiceId ?: voiceManager.getSelectedVoiceId(activeId)
+            val processed = SpeechStyleProcessor.process(
+                rawText = "Offline voices are ready on your device.",
+                preferences = prefs,
+                capabilities = ttsManager.state.value.capabilities
+            )
+            ttsManager.speak(
+                text = processed.textForSpeech,
+                sourceTag = SpeechQueueItem.SOURCE_PREVIEW,
+                voiceId = selectedVoiceId,
+                languageTag = prefs.languageTag.ifBlank { null },
+                speechRate = processed.effectiveRate,
+                pitch = processed.effectivePitch,
+                styleHint = processed.nativeStyleHint
+            )
+        }
     }
 
     fun stopPlayback() {
@@ -365,16 +457,14 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Speaks a single AI chat message without mutating displayed text.
      * Preempts any previous message playback cleanly via `replaceQueue = true`.
-     * Lazily initializes built-in Android Voices if no TTS provider is active yet.
+     * Lazily initializes the user's selected/active TTS model (falling back to Android Voices).
      */
     fun speakChatMessage(messageId: Long, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         viewModelScope.launch {
-            if (ttsManager.getActiveProvider() == null) {
-                val initRes = ttsManager.setProvider(androidTtsProvider)
-                if (initRes.isFailure) return@launch
-            }
+            val initRes = ensureActiveProviderReady()
+            if (initRes.isFailure) return@launch
             val prefs = speechPreferences.value
             val activeId = ttsManager.state.value.activeProviderId
             val voiceId = prefs.selectedVoiceId ?: activeId?.let { voiceManager.getSelectedVoiceId(it) }
@@ -424,6 +514,7 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVoiceConversationSession(): String {
+        viewModelScope.launch { ensureActiveProviderReady() }
         val prefs = speechPreferences.value
         val activeId = ttsManager.state.value.activeProviderId
         val voiceId = prefs.selectedVoiceId ?: activeId?.let { voiceManager.getSelectedVoiceId(it) }
@@ -605,6 +696,10 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (ttsState.value.activeProviderId == modelId) {
                 ttsManager.stop()
+            }
+            if (speechPreferences.value.selectedModelId == modelId) {
+                speechPrefsRepo.updateSelectedModel(null)
+                speechPrefsRepo.updateSelectedVoice(null)
             }
             ttsModelManager.uninstallModel(modelId)
                 .onSuccess {

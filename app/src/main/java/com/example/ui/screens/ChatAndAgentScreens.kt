@@ -47,10 +47,13 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -71,10 +74,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -155,7 +160,12 @@ fun AiChatScreen(
     onTogglePauseResumeSpeech: () -> Unit = {},
     onStopSpeech: () -> Unit = {},
     onAutoSpeakReplyCompleted: (messageId: Long, text: String) -> Unit = { _, _ -> },
-    onTtsConversationChanged: () -> Unit = {}
+    onTtsConversationChanged: () -> Unit = {},
+    activeTtsModelName: String = "Select TTS Model",
+    onToggleAutoSpeak: (() -> Unit)? = null,
+    onOpenTtsModelPicker: (() -> Unit)? = null,
+    onOpenSpeechSettings: (() -> Unit)? = null,
+    onOpenVoiceStore: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val actionColor = LocalRoleplayActionColor.current
@@ -164,40 +174,28 @@ fun AiChatScreen(
     var showSamplerDialog by remember { mutableStateOf(false) }
     var showModelSwitcher by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
+    var showVoiceMenu by remember { mutableStateOf(false) }
     var altGreetingIdx by remember(chatState.activeConversationId) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
 
-    val lastSavedReplyAfterLastUser = remember(messages) {
-        val lastUserIndex = messages.indexOfLast { it.role == "user" }
-        if (lastUserIndex >= 0) {
-            messages.subList(lastUserIndex + 1, messages.size)
-                .lastOrNull { it.role == "assistant" }
-                ?.content
-                ?.trim()
-        } else {
-            null
-        }
+    val lastSavedAssistantText = remember(messages) {
+        messages.lastOrNull { it.role == "assistant" }?.content?.trim()
     }
     val trimmedStreamingReply = chatState.streamingReply.trim()
-    val replyForCurrentTurnSaved = lastSavedReplyAfterLastUser != null &&
-        (trimmedStreamingReply.isEmpty() ||
-            !inferenceState.isGenerating ||
-            lastSavedReplyAfterLastUser.startsWith(trimmedStreamingReply) ||
-            trimmedStreamingReply.startsWith(lastSavedReplyAfterLastUser))
-    val showStreamingBubble = !replyForCurrentTurnSaved &&
-        (inferenceState.isGenerating || trimmedStreamingReply.isNotEmpty())
+    val streamAlreadySaved = trimmedStreamingReply.isNotEmpty() &&
+        lastSavedAssistantText != null &&
+        lastSavedAssistantText.startsWith(trimmedStreamingReply)
+    val showStreamingBubble = inferenceState.isGenerating ||
+        (trimmedStreamingReply.isNotEmpty() && !streamAlreadySaved)
 
-    LaunchedEffect(messages.size, showStreamingBubble, chatState.activeConversationId) {
+    LaunchedEffect(messages.size, showStreamingBubble, chatState.streamingReply.length, chatState.activeConversationId) {
         val total = messages.size + if (showStreamingBubble) 1 else 0
         if (total > 0) {
-            listState.animateScrollToItem((total - 1).coerceAtLeast(0))
-        }
-    }
-
-    LaunchedEffect(chatState.streamingReply.length) {
-        val count = listState.layoutInfo.totalItemsCount
-        if (showStreamingBubble && chatState.streamingReply.isNotEmpty() && count > 0) {
-            listState.scrollToItem(messages.size.coerceIn(0, count - 1))
+            if (showStreamingBubble && chatState.streamingReply.isNotEmpty() && listState.layoutInfo.totalItemsCount > 0) {
+                listState.scrollToItem(total - 1)
+            } else {
+                listState.animateScrollToItem(total - 1)
+            }
         }
     }
 
@@ -312,6 +310,188 @@ fun AiChatScreen(
                     modifier = Modifier.testTag("chat_new_thread_btn")
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "New Conversation")
+                }
+            }
+        }
+
+        val showTtsQuickBar = onOpenTtsModelPicker != null ||
+            onToggleAutoSpeak != null ||
+            onOpenSpeechSettings != null ||
+            chatTtsState.isChatPlaybackActive
+        if (showTtsQuickBar) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .testTag("tts_chat_quick_bar")
+            ) {
+                if (onOpenTtsModelPicker != null) {
+                    item(key = "tts_quick_model") {
+                        Surface(
+                            onClick = onOpenTtsModelPicker,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_tts_model_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.RecordVoiceOver,
+                                    contentDescription = "Select TTS model",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "TTS: $activeTtsModelName",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                if (onToggleAutoSpeak != null) {
+                    item(key = "tts_quick_auto_speak") {
+                        val autoOn = chatTtsState.autoSpeakEnabled
+                        Surface(
+                            onClick = onToggleAutoSpeak,
+                            color = if (autoOn) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainer
+                            },
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (autoOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_auto_speak_toggle")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                    contentDescription = "Toggle Auto-Speak",
+                                    tint = if (autoOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (autoOn) "Auto-Speak: On" else "Auto-Speak: Off",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (autoOn) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (autoOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+                if (onOpenSpeechSettings != null) {
+                    item(key = "tts_quick_settings") {
+                        Surface(
+                            onClick = onOpenSpeechSettings,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_speech_settings_btn")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = "AI Speech Settings",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "AI Speech",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+                if (chatTtsState.isChatPlaybackActive) {
+                    item(key = "tts_quick_pause_resume") {
+                        Surface(
+                            onClick = onTogglePauseResumeSpeech,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_tts_pause_resume_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (chatTtsState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    contentDescription = if (chatTtsState.isPaused) "Resume speech" else "Pause speech",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (chatTtsState.isPaused) "Resume" else "Pause",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                    item(key = "tts_quick_stop") {
+                        Surface(
+                            onClick = onStopSpeech,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_tts_stop_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = "Stop speech",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "Stop TTS",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -696,7 +876,7 @@ fun AiChatScreen(
                                                     } else {
                                                         MaterialTheme.colorScheme.onSurfaceVariant
                                                     },
-                                                    modifier = Modifier.size(16.dp)
+                                                    modifier = Modifier.size(18.dp)
                                                 )
                                             }
                                             if (chatTtsState.isMessageActive(msg.id)) {
@@ -708,7 +888,7 @@ fun AiChatScreen(
                                                         imageVector = Icons.Default.Stop,
                                                         contentDescription = "Stop speech",
                                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        modifier = Modifier.size(16.dp)
+                                                        modifier = Modifier.size(18.dp)
                                                     )
                                                 }
                                             }
@@ -975,9 +1155,27 @@ fun AiChatScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
+                if (onSpeakMessage != null || onOpenTtsModelPicker != null || onToggleAutoSpeak != null || onOpenSpeechSettings != null) {
+                    IconButton(
+                        onClick = { showVoiceMenu = true },
+                        modifier = Modifier
+                            .padding(bottom = 2.dp)
+                            .testTag("chat_composer_voice_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.RecordVoiceOver,
+                            contentDescription = "Voice & Speech Controls",
+                            tint = if (chatTtsState.isChatPlaybackActive || chatTtsState.autoSpeakEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
                 TextField(
                     value = input,
                     onValueChange = { input = it },
@@ -1466,6 +1664,165 @@ fun AiChatScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showHistoryDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showVoiceMenu) {
+        AlertDialog(
+            onDismissRequest = { showVoiceMenu = false },
+            modifier = Modifier.testTag("chat_voice_menu_dialog"),
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Text("Voice & AI Speech")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (onToggleAutoSpeak != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-Speak AI Replies",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "Speak finished replies automatically offline",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = chatTtsState.autoSpeakEnabled,
+                                onCheckedChange = { onToggleAutoSpeak() },
+                                modifier = Modifier.testTag("voice_menu_auto_speak_switch")
+                            )
+                        }
+                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                    }
+
+                    if (onOpenTtsModelPicker != null) {
+                        OutlinedButton(
+                            onClick = {
+                                showVoiceMenu = false
+                                onOpenTtsModelPicker()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("voice_menu_pick_model_btn")
+                        ) {
+                            Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "TTS Model: $activeTtsModelName",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (lastSavedAssistantMsg != null && onSpeakMessage != null) {
+                        if (chatTtsState.isChatPlaybackActive) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onTogglePauseResumeSpeech,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("voice_menu_pause_resume_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = if (chatTtsState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (chatTtsState.isPaused) "Resume" else "Pause")
+                                }
+                                OutlinedButton(
+                                    onClick = onStopSpeech,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("voice_menu_stop_btn")
+                                ) {
+                                    Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Stop")
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = {
+                                    showVoiceMenu = false
+                                    onSpeakMessage(lastSavedAssistantMsg.id, lastSavedAssistantMsg.content)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("voice_menu_speak_latest_btn")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Read Latest Reply Aloud")
+                            }
+                        }
+                    }
+
+                    if (onOpenSpeechSettings != null) {
+                        OutlinedButton(
+                            onClick = {
+                                showVoiceMenu = false
+                                onOpenSpeechSettings()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("voice_menu_speech_settings_btn")
+                        ) {
+                            Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("AI Speech Settings")
+                        }
+                    }
+
+                    if (onOpenVoiceStore != null) {
+                        OutlinedButton(
+                            onClick = {
+                                showVoiceMenu = false
+                                onOpenVoiceStore()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("voice_menu_voice_store_btn")
+                        ) {
+                            Icon(Icons.Default.Storefront, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Browse Voices Store")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showVoiceMenu = false }) { Text("Close") }
             }
         )
     }

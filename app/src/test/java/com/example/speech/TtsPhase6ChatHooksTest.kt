@@ -144,4 +144,57 @@ class TtsPhase6ChatHooksTest {
         assertEquals(2L, spokenId)
         assertEquals("Second reply text.", spokenText)
     }
+
+    @Test
+    fun `AiChatScreen exposes TTS model picker, Auto-Speak toggle, AI Speech shortcut, and composer voice button`() {
+        var autoSpeakToggles = 0
+        var modelPickerClicks = 0
+        var speechSettingsClicks = 0
+        var voiceStoreClicks = 0
+
+        composeRule.setContent {
+            LocalMindTheme(darkTheme = true) {
+                AiChatScreen(
+                    chatState = ChatUiState(activeConversationId = 10L),
+                    conversations = emptyList(),
+                    messages = emptyList(),
+                    downloadedModels = emptyList(),
+                    inferenceState = InferenceRuntimeState(isGenerating = false),
+                    onNewConversation = {},
+                    onSelectConversation = {},
+                    onLoadModel = { _, _ -> },
+                    onUpdateSettings = { _, _, _, _, _ -> },
+                    onSendMessage = {},
+                    onStopGeneration = {},
+                    onDismissError = {},
+                    onGoToModels = {},
+                    chatTtsState = ChatTtsPlaybackState(autoSpeakEnabled = false),
+                    activeTtsModelName = "Android System Voices",
+                    onToggleAutoSpeak = { autoSpeakToggles++ },
+                    onOpenTtsModelPicker = { modelPickerClicks++ },
+                    onOpenSpeechSettings = { speechSettingsClicks++ },
+                    onOpenVoiceStore = { voiceStoreClicks++ }
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tts_chat_quick_bar").assertExists()
+        composeRule.onNodeWithTag("chat_tts_model_pill").performClick()
+        composeRule.onNodeWithTag("chat_auto_speak_toggle").performClick()
+        composeRule.onNodeWithTag("chat_speech_settings_btn").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(1, modelPickerClicks)
+        assertEquals(1, autoSpeakToggles)
+        assertEquals(1, speechSettingsClicks)
+
+        // Composer voice button opens Voice & AI Speech dialog with real TTS actions
+        composeRule.onNodeWithTag("chat_composer_voice_btn").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_voice_menu_dialog").assertExists()
+        composeRule.onNodeWithTag("voice_menu_voice_store_btn").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, voiceStoreClicks)
+    }
 }

@@ -157,4 +157,63 @@ class TtsPhase8SettingsAndStyleTest {
         composeRule.onNodeWithTag("speech_settings_reset_btn").performClick()
         assertTrue(resetClicked)
     }
+
+    @Test
+    fun `SpeechSettingsScreen surfaces runtime errors and TtsModelPickerDialog selects only built-in or installed packs`() {
+        var dismissed = false
+        var pickedModelId: String? = null
+        val models = com.example.speech.models.TTSModelCatalog.initialEntries() +
+            com.example.speech.models.TTSModelMetadata(
+                id = "hf_test_kokoro",
+                repoId = "onnx-community/kokoro-test",
+                displayName = "Kokoro Test Installed",
+                category = com.example.speech.models.TtsModelCategory.KOKORO,
+                runtimeKind = com.example.speech.core.TtsRuntimeKind.ONNX_RUNTIME,
+                description = "Installed test model.",
+                verificationStatus = com.example.speech.models.TtsMetadataVerificationStatus.HF_VERIFIED,
+                installState = com.example.speech.models.TtsModelInstallState.INSTALLED_READY,
+                compatibilityStatus = com.example.speech.models.TtsCompatibilityStatus.COMPATIBLE,
+                verifiedSizeBytes = 12_000_000L,
+                voiceCount = 4,
+                sha256Verified = true
+            )
+
+        composeRule.setContent {
+            LocalMindTheme(darkTheme = true) {
+                SpeechSettingsScreen(
+                    preferences = SpeechPreferences(),
+                    activeModelName = "Android System Voices",
+                    activeVoiceName = "Default",
+                    capabilities = TtsCapabilities(),
+                    isSpeaking = false,
+                    errorMessage = "Audio preview engine unavailable.",
+                    onDismissError = { dismissed = true }
+                )
+                com.example.speech.ui.TtsModelPickerDialog(
+                    models = models,
+                    activeModelId = com.example.speech.models.TTSModelCatalog.ID_ANDROID_SYSTEM,
+                    onSelectModel = { pickedModelId = it.id },
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("tts_model_picker_dialog").assertExists()
+        composeRule.onNodeWithTag("tts_picker_item_hf_test_kokoro").performClick()
+        composeRule.waitForIdle()
+        assertEquals("hf_test_kokoro", pickedModelId)
+
+        // Unverified discovery entries must not appear in the active picker
+        assertEquals(
+            0,
+            composeRule.onAllNodes(hasTestTag("tts_picker_item_${com.example.speech.models.TTSModelCatalog.ID_KOKORO}"))
+                .fetchSemanticsNodes().size
+        )
+
+        composeRule.onNodeWithTag("speech_settings_error_banner").assertExists()
+        composeRule.onNodeWithTag("speech_settings_dismiss_error_btn").performClick()
+        composeRule.waitForIdle()
+        assertTrue(dismissed)
+    }
 }

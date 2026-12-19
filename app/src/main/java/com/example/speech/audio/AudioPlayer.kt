@@ -310,6 +310,13 @@ class AudioPlayer(
         }
     }
 
+    fun markStreamFinished() {
+        if (!stopRequested.get() && !isPaused.get()) {
+            focusManager.abandonFocus()
+            _playbackState.value = AudioPlaybackState.IDLE
+        }
+    }
+
     fun stop() {
         stopRequested.set(true)
         isPaused.set(false)

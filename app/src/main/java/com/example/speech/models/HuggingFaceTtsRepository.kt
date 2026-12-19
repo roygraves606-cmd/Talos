@@ -356,11 +356,11 @@ class HuggingFaceTtsRepository(
                 isGated ->
                     TtsCompatibilityStatus.CAUTION to "Gated repo: requires a Hugging Face token with accepted terms."
                 hasOnnx && !hasConfig ->
-                    TtsCompatibilityStatus.CAUTION to "ONNX weights found, but no config.json metadata detected. Runtime adapter verification (Phase 5) required."
+                    TtsCompatibilityStatus.CAUTION to "ONNX weights found, but no config.json metadata detected. Local synthesis may require an external config/phonemizer."
                 hasOnnx && hasCompleteSizes ->
-                    TtsCompatibilityStatus.CAUTION to "ONNX TTS artifacts verified for download. Runtime playback requires Phase 5 adapter."
+                    TtsCompatibilityStatus.CAUTION to "ONNX TTS artifacts verified for download into private storage; load locally to confirm runtime tensors."
                 hasGguf ->
-                    TtsCompatibilityStatus.CAUTION to "GGUF artifact detected. Dedicated TTS GGUF adapter not yet enabled."
+                    TtsCompatibilityStatus.CAUTION to "GGUF artifact detected. Dedicated TTS GGUF adapter is not enabled in this build."
                 else ->
                     TtsCompatibilityStatus.UNKNOWN to "Artifacts detected; verify sizes and runtime adapter compatibility."
             }

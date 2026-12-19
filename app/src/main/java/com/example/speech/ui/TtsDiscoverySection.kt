@@ -298,7 +298,7 @@ fun TtsRepoInspectionDialog(
                     }
                 )
                 InspectRow("Download Files", "${repo.downloadFiles.size} file(s)")
-                InspectRow("Est. RAM", "TBD (Phase 5 profiling)")
+                InspectRow("Est. RAM", "Verified on load")
                 InspectRow("Voices", "Unverified")
 
                 Text(
