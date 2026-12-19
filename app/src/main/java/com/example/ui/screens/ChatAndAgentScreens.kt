@@ -368,6 +368,49 @@ fun AiChatScreen(
             }
         }
 
+        // Vision & mmproj Selector Quick Bar when model supports vision
+        AnimatedVisibility(
+            visible = chatState.supportsVision,
+            enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+            exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = chatState.visionEnabled,
+                    onClick = { onToggleVision(!chatState.visionEnabled) },
+                    label = { Text(if (chatState.visionEnabled) "Vision: ON" else "Vision: OFF") },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Image,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("vision_toggle_chip")
+                )
+                if (chatState.availableMmprojs.isNotEmpty()) {
+                    val currentMmprojName = chatState.selectedMmprojPath?.let { File(it).name } ?: "Auto mmproj"
+                    AssistChip(
+                        onClick = {
+                            // Cycle through available mmprojs
+                            val list = chatState.availableMmprojs
+                            val idx = list.indexOf(chatState.selectedMmprojPath).coerceAtLeast(0)
+                            val next = list[(idx + 1) % list.size]
+                            onSelectMmproj(next)
+                        },
+                        label = { Text(currentMmprojName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        modifier = Modifier.testTag("mmproj_selector_chip")
+                    )
+                }
+            }
+        }
+
         val showTtsQuickBar = onOpenTtsModelPicker != null ||
             onToggleAutoSpeak != null ||
             onOpenSpeechSettings != null ||
@@ -1319,29 +1362,27 @@ fun AiChatScreen(
                     .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
-                if (chatState.supportsVision) {
-                    IconButton(
-                        onClick = {
-                            photoPickerLauncher.launch(
-                                androidx.activity.result.PickVisualMediaRequest(
-                                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
-                                )
+                IconButton(
+                    onClick = {
+                        photoPickerLauncher.launch(
+                            androidx.activity.result.PickVisualMediaRequest(
+                                androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
                             )
-                        },
-                        modifier = Modifier
-                            .padding(bottom = 2.dp)
-                            .testTag("chat_attach_image_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Image,
-                            contentDescription = "Attach image for vision chat",
-                            tint = if (chatState.stagedImageUri != null) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
                         )
-                    }
+                    },
+                    modifier = Modifier
+                        .padding(bottom = 2.dp)
+                        .testTag("chat_attach_image_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = "Attach image for vision chat",
+                        tint = if (chatState.stagedImageUri != null) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
                 }
                 if (onSpeakMessage != null || onOpenTtsModelPicker != null || onToggleAutoSpeak != null || onOpenSpeechSettings != null) {
                     IconButton(
