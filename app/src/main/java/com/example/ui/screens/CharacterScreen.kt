@@ -41,6 +41,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -99,6 +100,7 @@ fun CharactersScreen(
     onEditCharacter: (RoleplayCharacterEntity) -> Unit,
     onDeleteCharacter: (RoleplayCharacterEntity) -> Unit,
     onStartRoleplayChat: (RoleplayCharacterEntity) -> Unit,
+    onCallCharacter: (RoleplayCharacterEntity) -> Unit = {},
     onCloseStudio: () -> Unit,
     onSetStep: (Int) -> Unit,
     onUpdateDraft: ((RoleplayCharacterDraft) -> RoleplayCharacterDraft) -> Unit,
@@ -162,7 +164,8 @@ fun CharactersScreen(
                     onLaunchPngImport = { pngCardPicker.launch(arrayOf("image/png")) },
                     onEditCharacter = onEditCharacter,
                     onDeleteCharacter = onDeleteCharacter,
-                    onStartChat = onStartRoleplayChat
+                    onStartChat = onStartRoleplayChat,
+                    onCallCharacter = onCallCharacter
                 )
             }
         }
@@ -256,7 +259,8 @@ private fun CharacterLibraryContent(
     onLaunchPngImport: () -> Unit,
     onEditCharacter: (RoleplayCharacterEntity) -> Unit,
     onDeleteCharacter: (RoleplayCharacterEntity) -> Unit,
-    onStartChat: (RoleplayCharacterEntity) -> Unit
+    onStartChat: (RoleplayCharacterEntity) -> Unit,
+    onCallCharacter: (RoleplayCharacterEntity) -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var ratingFilter by remember { mutableStateOf<String>("All") }
@@ -447,6 +451,7 @@ private fun CharacterLibraryContent(
                             CharacterLibraryCard(
                                 entity = entity,
                                 onChat = { onStartChat(entity) },
+                                onCall = { onCallCharacter(entity) },
                                 onEdit = { onEditCharacter(entity) },
                                 onDelete = { pendingDelete = entity },
                                 modifier = Modifier.weight(1f)
@@ -484,6 +489,7 @@ private fun CharacterLibraryContent(
 private fun CharacterLibraryCard(
     entity: RoleplayCharacterEntity,
     onChat: () -> Unit,
+    onCall: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
@@ -592,29 +598,42 @@ private fun CharacterLibraryCard(
                 Button(
                     onClick = onChat,
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("chat_character_btn_${entity.id}")
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(5.dp))
                     Text("Chat")
                 }
                 OutlinedButton(
-                    onClick = onEdit,
+                    onClick = onCall,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("call_character_btn_${entity.id}")
+                ) {
+                    Icon(
+                        Icons.Default.Call,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("Call", color = MaterialTheme.colorScheme.primary)
+                }
+                IconButton(
+                    onClick = onEdit,
                     modifier = Modifier.testTag("edit_character_btn_${entity.id}")
                 ) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit ${entity.displayName}", modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Edit, contentDescription = "Edit ${entity.displayName}", modifier = Modifier.size(18.dp))
                 }
                 IconButton(
                     onClick = onDelete,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .testTag("delete_character_btn_${entity.id}")
+                    modifier = Modifier.testTag("delete_character_btn_${entity.id}")
                 ) {
                     Icon(
                         Icons.Default.DeleteOutline,

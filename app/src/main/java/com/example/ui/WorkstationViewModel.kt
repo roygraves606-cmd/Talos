@@ -1534,6 +1534,287 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         app.inferenceEngine.clearError()
     }
 
+    /**
+     * Prepares the shared chat/roleplay backend for a voice-to-voice Speak Mode session
+     * or Character Call (`characterId != null`). Auto-loads the preferred local model if needed.
+     */
+    suspend fun prepareVoiceCallSession(characterId: Long?): RoleplayCharacterDraft? {
+        app.inferenceEngine.clearError()
+        val now = System.currentTimeMillis()
+        val convId: Long
+        val draft: RoleplayCharacterDraft?
+
+        if (characterId != null) {
+            val entity = withContext(Dispatchers.IO) { db.characterDao().getById(characterId) }
+            draft = entity?.toDraft()
+            if (entity != null && draft != null) {
+                val existingConv = withContext(Dispatchers.IO) {
+                    conversations.value.firstOrNull { it.characterId == entity.id && !it.isHidden }
+                }
+                val baseSystemPrompt = RoleplayPromptEngine.buildEffectiveSystemPrompt(
+                    character = draft,
+                    userName = existingConv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User",
+                    recentMessagesAndPrompt = emptyList()
+                )
+                convId = existingConv?.id ?: withContext(Dispatchers.IO) {
+                    db.conversationDao().insert(
+                        ConversationEntity(
+                            title = "Call · ${draft.displayName.ifBlank { draft.effectiveCharName }}".take(36),
+                            modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
+                            systemPrompt = baseSystemPrompt,
+                            characterId = entity.id,
+                            userPersonaName = "User",
+                            createdAtMs = now,
+                            updatedAtMs = now
+                        )
+                    )
+                }
+                val opening = RoleplayPromptEngine.replaceMacros(
+                    draft.firstMessage,
+                    draft.effectiveCharName,
+                    existingConv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User"
+                ).trim()
+                if (existingConv == null && opening.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().insertMessage(
+                            ChatMessageEntity(
+                                conversationId = convId,
+                                role = "assistant",
+                                content = opening,
+                                createdAtMs = now
+                            )
+                        )
+                    }
+                }
+                _chatUi.update {
+                    it.copy(
+                        activeConversationId = convId,
+                        systemPrompt = baseSystemPrompt,
+                        streamingReply = "",
+                        error = null
+                    )
+                }
+                val samplerSettings = InferenceSamplerSettings(
+                    systemPrompt = baseSystemPrompt,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength,
+                    speedMode = _chatUi.value.speedMode
+                )
+                app.inferenceEngine.resetConversation(
+                    settings = samplerSettings,
+                    initialAssistantGreeting = opening.takeIf { it.isNotEmpty() }
+                )
+                lastLiveChatConvId = convId
+                lastLiveChatEpoch = inferenceState.value.conversationEpoch
+            }
+        } else {
+            draft = null
+            val currentConv = activeConversation.value
+            val generalConv = if (currentConv != null && currentConv.characterId == null) {
+                currentConv
+            } else {
+                conversations.value.firstOrNull { it.characterId == null && !it.isHidden }
+            }
+            val sysPrompt = generalConv?.systemPrompt?.takeIf { it.isNotBlank() }
+                ?: InferenceSamplerSettings.DEFAULT_SYSTEM_PROMPT
+            convId = generalConv?.id ?: withContext(Dispatchers.IO) {
+                db.conversationDao().insert(
+                    ConversationEntity(
+                        title = "Live Voice Session",
+                        modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
+                        systemPrompt = sysPrompt,
+                        createdAtMs = now,
+                        updatedAtMs = now
+                    )
+                )
+            }
+            _chatUi.update {
+                it.copy(
+                    activeConversationId = convId,
+                    systemPrompt = sysPrompt,
+                    streamingReply = "",
+                    error = null
+                )
+            }
+            val needsReset = generalConv?.id != currentConv?.id
+            if (needsReset) {
+                app.inferenceEngine.resetConversation(
+                    InferenceSamplerSettings(
+                        systemPrompt = sysPrompt,
+                        temperature = _chatUi.value.temperature,
+                        topP = _chatUi.value.topP,
+                        topK = _chatUi.value.topK,
+                        contextLength = _chatUi.value.contextLength,
+                        speedMode = _chatUi.value.speedMode
+                    )
+                )
+                lastLiveChatConvId = convId
+                lastLiveChatEpoch = inferenceState.value.conversationEpoch
+            }
+        }
+
+        if (!inferenceState.value.isReady && !inferenceState.value.isLoading) {
+            val downloaded = withContext(Dispatchers.IO) { db.downloadedModelDao().getAllOnce() }
+            val preferredId = preferences.value.activeModelRepoId
+            val candidate = preferredId?.let { id -> downloaded.firstOrNull { it.repoId == id } }
+                ?: downloaded.firstOrNull { evaluateDownloadedCompatibility(it).tier != CompatibilityTier.RED }
+                ?: downloaded.firstOrNull()
+            if (candidate != null) {
+                loadModel(candidate, null)
+            }
+        }
+        return draft
+    }
+
+    /**
+     * Executes a single hands-free voice turn against the shared local LLM backend, streaming
+     * cumulative partial replies directly to [onStreamProgress] for low-latency sentence-chunked TTS.
+     */
+    fun sendVoiceTurnMessage(
+        spokenText: String,
+        onStreamProgress: (cumulativeText: String) -> Unit,
+        onStreamComplete: (finalText: String) -> Unit,
+        onTurnError: (String) -> Unit
+    ) {
+        val trimmed = spokenText.trim()
+        if (trimmed.isEmpty()) {
+            onTurnError("No speech detected.")
+            return
+        }
+        if (!inferenceState.value.isReady) {
+            val msg = inferenceState.value.lastError ?: if (inferenceState.value.isLoading) {
+                "Local model is still loading."
+            } else {
+                "No local model loaded yet."
+            }
+            onTurnError(msg)
+            return
+        }
+
+        chatJob?.cancel()
+        app.inferenceEngine.clearError()
+        val startMs = System.currentTimeMillis()
+        val accumulator = StringBuilder()
+
+        chatJob = viewModelScope.launch(vmExceptionHandler) {
+            var activeCid = _chatUi.value.activeConversationId
+            try {
+                val now = System.currentTimeMillis()
+                val resolvedCid = activeCid ?: conversations.value.firstOrNull()?.id ?: withContext(Dispatchers.IO) {
+                    db.conversationDao().insert(
+                        ConversationEntity(
+                            title = trimmed.take(36),
+                            modelRepoId = inferenceState.value.activeModel?.repoId ?: "unloaded",
+                            systemPrompt = _chatUi.value.systemPrompt,
+                            createdAtMs = now,
+                            updatedAtMs = now
+                        )
+                    )
+                }.also { createdId ->
+                    _chatUi.update { it.copy(activeConversationId = createdId) }
+                }
+                activeCid = resolvedCid
+
+                val priorMessages = withContext(Dispatchers.IO) {
+                    db.conversationDao().getMessagesOnce(resolvedCid)
+                }
+                val conv = withContext(Dispatchers.IO) {
+                    db.conversationDao().getById(resolvedCid)
+                }
+                val characterDraft = conv?.characterId?.let { charId ->
+                    withContext(Dispatchers.IO) { db.characterDao().getById(charId)?.toDraft() }
+                }
+                val hiddenCharacterMessages = conv?.characterId?.let { charId ->
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().getHiddenCharacterMessages(charId)
+                            .filter { it.conversationId != resolvedCid }
+                    }
+                }.orEmpty()
+                val userName = conv?.userPersonaName?.takeIf { it.isNotBlank() } ?: "User"
+                val currentEpoch = inferenceState.value.conversationEpoch
+                val needsHistoryReplay = priorMessages.isNotEmpty() &&
+                    (lastLiveChatConvId != resolvedCid || lastLiveChatEpoch != currentEpoch)
+
+                withContext(Dispatchers.IO) {
+                    db.conversationDao().insertMessage(
+                        ChatMessageEntity(
+                            conversationId = resolvedCid,
+                            role = "user",
+                            content = trimmed,
+                            createdAtMs = now
+                        )
+                    )
+                }
+
+                val voiceStyleTurnText = if (characterDraft == null) {
+                    "$trimmed\n\n[Respond naturally in concise spoken sentences suitable for voice conversation.]"
+                } else {
+                    trimmed
+                }
+                val promptForModel = buildModelPromptWithHistory(
+                    userText = voiceStyleTurnText,
+                    characterDraft = characterDraft,
+                    userName = userName,
+                    priorMessages = priorMessages,
+                    hiddenCharacterMessages = hiddenCharacterMessages,
+                    needsHistoryReplay = needsHistoryReplay
+                )
+                val effectiveSysPrompt = conv?.systemPrompt?.takeIf { it.isNotBlank() } ?: _chatUi.value.systemPrompt
+                val settings = InferenceSamplerSettings(
+                    systemPrompt = effectiveSysPrompt,
+                    temperature = _chatUi.value.temperature,
+                    topP = _chatUi.value.topP,
+                    topK = _chatUi.value.topK,
+                    contextLength = _chatUi.value.contextLength,
+                    speedMode = _chatUi.value.speedMode
+                )
+
+                runCatching {
+                    LocalInferenceService.start(app, "LocalMind Live Voice", "Generating spoken reply...")
+                }
+
+                app.inferenceEngine.generateStreaming(promptForModel, settings, null).collect { chunk ->
+                    if (chunk.isNotEmpty()) {
+                        accumulator.append(chunk)
+                        onStreamProgress(accumulator.toString())
+                    }
+                }
+
+                lastLiveChatConvId = resolvedCid
+                lastLiveChatEpoch = inferenceState.value.conversationEpoch
+
+                val reply = accumulator.toString().trim()
+                if (reply.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        db.conversationDao().insertMessage(
+                            ChatMessageEntity(
+                                conversationId = resolvedCid,
+                                role = "assistant",
+                                content = reply,
+                                tokenCount = reply.split(Regex("\\s+")).size,
+                                inferenceMs = System.currentTimeMillis() - startMs
+                            )
+                        )
+                    }
+                    onStreamComplete(reply)
+                } else {
+                    val emptyMsg = inferenceState.value.lastError ?: "Model returned an empty response."
+                    onTurnError(emptyMsg)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val errMsg = t.message?.takeIf { it.isNotBlank() }
+                    ?: "Voice reply failed (${t::class.java.simpleName})."
+                onTurnError(errMsg)
+            } finally {
+                runCatching { LocalInferenceService.stop(app) }
+            }
+        }
+    }
+
     // ---- Roleplay Characters & Studio ----
 
     fun openNewCharacterStudio() {

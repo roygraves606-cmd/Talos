@@ -111,6 +111,7 @@ import com.example.hardware.ModelCompatibilityManager
 import com.example.inference.InferenceRuntimeState
 import com.example.speech.models.TTSModelCatalog
 import com.example.speech.ui.ModelDetailsScreen
+import com.example.speech.ui.SpeakModeScreen
 import com.example.speech.ui.SpeechSettingsScreen
 import com.example.speech.ui.TtsModelPickerDialog
 import com.example.speech.ui.TtsViewModel
@@ -139,6 +140,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object FilesRoute
 @Serializable data object DeviceMonitorRoute
 @Serializable data object SettingsRoute
+@Serializable data class SpeakModeRoute(val characterId: Long? = null)
 
 private data class NavDestinationItem(
     val route: Any,
@@ -152,6 +154,7 @@ private data class NavDestinationItem(
 private val WORKSTATION_DESTINATIONS = listOf(
     NavDestinationItem(HomeRoute, "Home", "Home", Icons.Default.Home, "nav_home", true),
     NavDestinationItem(AiChatRoute, "AI Chat", "Chat", Icons.AutoMirrored.Filled.Chat, "nav_chat", true),
+    NavDestinationItem(SpeakModeRoute(), "Speak Mode", "Speak", Icons.Default.GraphicEq, "nav_speak", false),
     NavDestinationItem(CharactersRoute, "Characters", "Chars", Icons.Default.Person, "nav_characters", true),
     NavDestinationItem(ModelsRoute, "Models", "Models", Icons.Default.DeveloperBoard, "nav_models", true),
     NavDestinationItem(VoiceStoreRoute, "Voices Store", "Voices", Icons.Default.RecordVoiceOver, "nav_voices", false),
@@ -295,13 +298,15 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
         }
     }
 
+    val isFullScreenSpeakMode = currentDest?.hasRoute<SpeakModeRoute>() == true
+
     Box(modifier = Modifier.fillMaxSize()) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 680.dp
 
         ModalNavigationDrawer(
             drawerState = drawerState,
-            gesturesEnabled = !useRail,
+            gesturesEnabled = !useRail && !isFullScreenSpeakMode,
             drawerContent = {
                 ModalDrawerSheet(
                     drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -348,7 +353,7 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
             }
         ) {
             Row(modifier = Modifier.fillMaxSize()) {
-                if (useRail) {
+                if (useRail && !isFullScreenSpeakMode) {
                     NavigationRail(
                         containerColor = MaterialTheme.colorScheme.background,
                         windowInsets = WindowInsets.safeDrawing
@@ -377,9 +382,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
 
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
-                    contentWindowInsets = WindowInsets.safeDrawing,
+                    contentWindowInsets = if (isFullScreenSpeakMode) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
+                        if (!isFullScreenSpeakMode) {
                         Column {
                             TopAppBar(
                                 title = {
@@ -437,9 +443,10 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                             )
                             HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                         }
+                        }
                     },
                     bottomBar = {
-                        if (!useRail) {
+                        if (!useRail && !isFullScreenSpeakMode) {
                             Column {
                                 HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                                 NavigationBar(
@@ -475,9 +482,13 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                         exitTransition = { fadeOut(animationSpec = tween(160)) },
                         popEnterTransition = { fadeIn(animationSpec = tween(200)) },
                         popExitTransition = { fadeOut(animationSpec = tween(160)) },
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
+                        modifier = if (isFullScreenSpeakMode) {
+                            Modifier.fillMaxSize()
+                        } else {
+                            Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        }
                     ) {
                         composable<HomeRoute> {
                             HomeScreen(
@@ -553,12 +564,57 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                 onOpenTtsModelPicker = ttsViewModel?.let { { showTtsModelPicker = true } },
                                 onOpenSpeechSettings = ttsViewModel?.let { { navigateTo(SpeechSettingsRoute) } },
                                 onOpenVoiceStore = ttsViewModel?.let { { navigateTo(VoiceStoreRoute) } },
+                                onOpenSpeakMode = { navController.navigate(SpeakModeRoute()) },
                                 onStageImage = viewModel::stageImageForChat,
                                 onRemoveStagedImage = viewModel::removeStagedImage,
                                 onStageFile = viewModel::stageFileForChat,
                                 onRemoveStagedFile = viewModel::removeStagedFile,
                                 onToggleVision = viewModel::toggleVisionEnabled,
                                 onSelectMmproj = viewModel::selectMmproj
+                            )
+                        }
+                        composable<SpeakModeRoute> { backStackEntry ->
+                            val route = backStackEntry.toRoute<SpeakModeRoute>()
+                            val ttsState = ttsViewModel?.ttsState?.collectAsStateWithLifecycle()?.value
+                                ?: com.example.speech.core.TtsManagerState()
+                            val voiceConvState = ttsViewModel?.voiceConversationState?.collectAsStateWithLifecycle()?.value
+                                ?: com.example.speech.core.VoiceConversationTtsState()
+                            val speechPrefs = ttsViewModel?.speechPreferences?.collectAsStateWithLifecycle()?.value
+                            val ttsModels = ttsViewModel?.catalogModels?.collectAsStateWithLifecycle()?.value.orEmpty()
+                            val activeTtsId = ttsState.activeProviderId
+                                ?: speechPrefs?.selectedModelId
+                                ?: TTSModelCatalog.ID_ANDROID_SYSTEM
+                            val activeTtsName = ttsModels.firstOrNull { it.id == activeTtsId }?.displayName
+                                ?: "Android Voices"
+                            SpeakModeScreen(
+                                characterId = route.characterId,
+                                activeCharacter = activeChatCharacter,
+                                inferenceState = inferenceState,
+                                downloadedModels = downloadedModels,
+                                ttsState = ttsState,
+                                voiceConversationState = voiceConvState,
+                                speechLanguageTag = speechPrefs?.languageTag,
+                                preferOfflineSpeech = prefs.offlineMode,
+                                activeTtsModelName = activeTtsName,
+                                onPrepareCallBackend = viewModel::prepareVoiceCallSession,
+                                onPrepareTtsVoiceSession = {
+                                    ttsViewModel?.prepareAndStartVoiceSession()
+                                        ?: Result.failure(IllegalStateException("TTS engine unavailable."))
+                                },
+                                onSubmitVoiceTurn = viewModel::sendVoiceTurnMessage,
+                                onVoiceStreamProgress = { text, sid ->
+                                    ttsViewModel?.onVoiceConversationStreamProgress(text, sid)
+                                },
+                                onVoiceStreamComplete = { sid ->
+                                    ttsViewModel?.onVoiceConversationStreamCompleted(sid)
+                                },
+                                onVoiceBargeIn = { ttsViewModel?.onVoiceConversationBargeIn() },
+                                onStopGeneration = viewModel::stopChatGeneration,
+                                onEndVoiceSession = { ttsViewModel?.endVoiceConversationSession() },
+                                onOpenTtsModelPicker = { showTtsModelPicker = true },
+                                onOpenSpeechSettings = { navigateTo(SpeechSettingsRoute) },
+                                onGoToModels = { navigateTo(ModelsRoute) },
+                                onClose = { navController.popBackStack() }
                             )
                         }
                         composable<CharactersRoute> {
@@ -574,6 +630,9 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                     viewModel.startRoleplayChat(charEntity) {
                                         navigateTo(AiChatRoute)
                                     }
+                                },
+                                onCallCharacter = { charEntity ->
+                                    navController.navigate(SpeakModeRoute(characterId = charEntity.id))
                                 },
                                 onCloseStudio = viewModel::closeCharacterStudio,
                                 onSetStep = viewModel::setCharacterStep,

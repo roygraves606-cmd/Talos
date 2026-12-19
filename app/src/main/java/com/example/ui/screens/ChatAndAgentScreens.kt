@@ -181,6 +181,7 @@ fun AiChatScreen(
     onOpenTtsModelPicker: (() -> Unit)? = null,
     onOpenSpeechSettings: (() -> Unit)? = null,
     onOpenVoiceStore: (() -> Unit)? = null,
+    onOpenSpeakMode: (() -> Unit)? = null,
     onStageImage: (Uri) -> Unit = {},
     onRemoveStagedImage: () -> Unit = {},
     onStageFile: (Uri) -> Unit = {},
@@ -423,7 +424,8 @@ fun AiChatScreen(
             }
         }
 
-        val showTtsQuickBar = onOpenTtsModelPicker != null ||
+        val showTtsQuickBar = onOpenSpeakMode != null ||
+            onOpenTtsModelPicker != null ||
             onToggleAutoSpeak != null ||
             onOpenSpeechSettings != null ||
             chatTtsState.isChatPlaybackActive
@@ -436,6 +438,39 @@ fun AiChatScreen(
                     .padding(top = 6.dp)
                     .testTag("tts_chat_quick_bar")
             ) {
+                if (onOpenSpeakMode != null) {
+                    item(key = "tts_quick_speak_mode") {
+                        Surface(
+                            onClick = onOpenSpeakMode,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_speak_mode_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = "Open Live Speak Mode",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "Speak Mode",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
                 if (onOpenTtsModelPicker != null) {
                     item(key = "tts_quick_model") {
                         Surface(
@@ -1668,28 +1703,49 @@ fun AiChatScreen(
                 } else {
                     val isImagePreparing = chatState.stagedImageState is com.example.inference.StagedImageState.Preparing
                     val hasPayload = input.isNotBlank() || chatState.stagedImagePath != null || chatState.stagedFile != null
-                    val canSend = inferenceState.isReady && !isImagePreparing && hasPayload
-                    Surface(
-                        onClick = {
-                            val txt = input
-                            input = ""
-                            onSendMessage(txt)
-                        },
-                        enabled = canSend,
-                        shape = CircleShape,
-                        color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier
-                            .padding(bottom = 2.dp)
-                            .size(48.dp)
-                            .testTag("chat_send_btn")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.ArrowForward,
-                                contentDescription = "Send Message",
-                                tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
+                    if (!hasPayload && !isImagePreparing && onOpenSpeakMode != null) {
+                        Surface(
+                            onClick = onOpenSpeakMode,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(bottom = 2.dp)
+                                .size(48.dp)
+                                .testTag("chat_speak_mode_btn")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Default.GraphicEq,
+                                    contentDescription = "Start Live Speak Mode",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        val canSend = inferenceState.isReady && !isImagePreparing && hasPayload
+                        Surface(
+                            onClick = {
+                                val txt = input
+                                input = ""
+                                onSendMessage(txt)
+                            },
+                            enabled = canSend,
+                            shape = CircleShape,
+                            color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .padding(bottom = 2.dp)
+                                .size(48.dp)
+                                .testTag("chat_send_btn")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.ArrowForward,
+                                    contentDescription = "Send Message",
+                                    tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }

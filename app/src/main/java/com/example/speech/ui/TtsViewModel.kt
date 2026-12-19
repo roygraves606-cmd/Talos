@@ -519,8 +519,12 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
         speakChatMessage(messageId, text)
     }
 
-    fun startVoiceConversationSession(): String {
-        viewModelScope.launch { ensureActiveProviderReady() }
+    suspend fun prepareAndStartVoiceSession(): Result<String> {
+        val ready = ensureActiveProviderReady()
+        if (ready.isFailure) {
+            val err = ready.exceptionOrNull() ?: IllegalStateException("TTS voice engine failed to initialize.")
+            return Result.failure(err)
+        }
         val prefs = speechPreferences.value
         val activeId = ttsManager.state.value.activeProviderId
         val voiceId = prefs.selectedVoiceId ?: activeId?.let { voiceManager.getSelectedVoiceId(it) }
@@ -529,13 +533,53 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
             preferences = prefs,
             capabilities = ttsManager.state.value.capabilities
         )
-        return voiceConversationController.startNewSession(
+        val sid = voiceConversationController.startNewSession(
             voiceId = voiceId,
             languageTag = prefs.languageTag.ifBlank { null },
             speechRate = processed.effectiveRate,
             pitch = processed.effectivePitch,
             styleHint = processed.nativeStyleHint
         )
+        return Result.success(sid)
+    }
+
+    fun startVoiceConversationSession(): String {
+        val prefs = speechPreferences.value
+        val activeId = ttsManager.state.value.activeProviderId
+        val voiceId = prefs.selectedVoiceId ?: activeId?.let { voiceManager.getSelectedVoiceId(it) }
+        val processed = SpeechStyleProcessor.process(
+            rawText = "ok",
+            preferences = prefs,
+            capabilities = ttsManager.state.value.capabilities
+        )
+        val sid = voiceConversationController.startNewSession(
+            voiceId = voiceId,
+            languageTag = prefs.languageTag.ifBlank { null },
+            speechRate = processed.effectiveRate,
+            pitch = processed.effectivePitch,
+            styleHint = processed.nativeStyleHint
+        )
+        viewModelScope.launch {
+            if (ensureActiveProviderReady().isSuccess) {
+                val refreshedPrefs = speechPreferences.value
+                val refreshedActiveId = ttsManager.state.value.activeProviderId
+                val refreshedVoiceId = refreshedPrefs.selectedVoiceId
+                    ?: refreshedActiveId?.let { voiceManager.getSelectedVoiceId(it) }
+                val refreshedProcessed = SpeechStyleProcessor.process(
+                    rawText = "ok",
+                    preferences = refreshedPrefs,
+                    capabilities = ttsManager.state.value.capabilities
+                )
+                voiceConversationController.updateSpeechParams(
+                    voiceId = refreshedVoiceId,
+                    languageTag = refreshedPrefs.languageTag.ifBlank { null },
+                    speechRate = refreshedProcessed.effectiveRate,
+                    pitch = refreshedProcessed.effectivePitch,
+                    styleHint = refreshedProcessed.nativeStyleHint
+                )
+            }
+        }
+        return sid
     }
 
     fun endVoiceConversationSession() {
