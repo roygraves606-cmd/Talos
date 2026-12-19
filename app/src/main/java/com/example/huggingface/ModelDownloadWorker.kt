@@ -58,6 +58,7 @@ class ModelDownloadWorker(
         val license = inputData.getString(KEY_LICENSE) ?: "Unknown"
         val contextLength = inputData.getInt(KEY_CONTEXT_LENGTH, 4096)
         val supportsGpu = inputData.getBoolean(KEY_SUPPORTS_GPU, true)
+        val isCompanionFile = inputData.getBoolean(KEY_IS_COMPANION_FILE, false)
 
         val db = LocalMindDatabase.getInstance(applicationContext)
         val historyDao = db.downloadHistoryDao()
@@ -82,24 +83,26 @@ class ModelDownloadWorker(
             val sizeOk = expectedBytes <= 0L || targetFile.length() == expectedBytes
             val shaOk = expectedSha256.isNullOrBlank() || verifySha256(targetFile, expectedSha256)
             if (sizeOk && shaOk) {
-                modelDao.upsert(
-                    DownloadedModelEntity(
-                        repoId = repoId,
-                        displayName = displayName,
-                        architecture = architecture,
-                        parameterBillions = paramBillions,
-                        quantization = quantization,
-                        fileName = fileName,
-                        localPath = targetFile.absolutePath,
-                        fileSizeBytes = targetFile.length(),
-                        sha256Expected = expectedSha256,
-                        sha256Verified = !expectedSha256.isNullOrBlank(),
-                        license = license,
-                        contextLength = contextLength,
-                        supportsGpu = supportsGpu,
-                        downloadedAtMs = System.currentTimeMillis()
+                if (!isCompanionFile) {
+                    modelDao.upsert(
+                        DownloadedModelEntity(
+                            repoId = repoId,
+                            displayName = displayName,
+                            architecture = architecture,
+                            parameterBillions = paramBillions,
+                            quantization = quantization,
+                            fileName = fileName,
+                            localPath = targetFile.absolutePath,
+                            fileSizeBytes = targetFile.length(),
+                            sha256Expected = expectedSha256,
+                            sha256Verified = !expectedSha256.isNullOrBlank(),
+                            license = license,
+                            contextLength = contextLength,
+                            supportsGpu = supportsGpu,
+                            downloadedAtMs = System.currentTimeMillis()
+                        )
                     )
-                )
+                }
                 historyDao.upsert(
                     DownloadHistoryEntity(
                         id = downloadId,
@@ -372,24 +375,26 @@ class ModelDownloadWorker(
                     partFile.delete()
                 }
 
-                modelDao.upsert(
-                    DownloadedModelEntity(
-                        repoId = repoId,
-                        displayName = displayName,
-                        architecture = architecture,
-                        parameterBillions = paramBillions,
-                        quantization = quantization,
-                        fileName = fileName,
-                        localPath = targetFile.absolutePath,
-                        fileSizeBytes = targetFile.length(),
-                        sha256Expected = expectedSha256,
-                        sha256Verified = verified,
-                        license = license,
-                        contextLength = contextLength,
-                        supportsGpu = supportsGpu,
-                        downloadedAtMs = System.currentTimeMillis()
+                if (!isCompanionFile) {
+                    modelDao.upsert(
+                        DownloadedModelEntity(
+                            repoId = repoId,
+                            displayName = displayName,
+                            architecture = architecture,
+                            parameterBillions = paramBillions,
+                            quantization = quantization,
+                            fileName = fileName,
+                            localPath = targetFile.absolutePath,
+                            fileSizeBytes = targetFile.length(),
+                            sha256Expected = expectedSha256,
+                            sha256Verified = verified,
+                            license = license,
+                            contextLength = contextLength,
+                            supportsGpu = supportsGpu,
+                            downloadedAtMs = System.currentTimeMillis()
+                        )
                     )
-                )
+                }
 
                 historyDao.upsert(
                     DownloadHistoryEntity(
@@ -525,6 +530,7 @@ class ModelDownloadWorker(
         const val KEY_LICENSE = "license"
         const val KEY_CONTEXT_LENGTH = "context_length"
         const val KEY_SUPPORTS_GPU = "supports_gpu"
+        const val KEY_IS_COMPANION_FILE = "is_companion_file"
         const val KEY_ERROR = "error"
 
         const val STATUS_QUEUED = "QUEUED"

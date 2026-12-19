@@ -257,15 +257,19 @@ class HuggingFaceTtsRepository(
             return when {
                 name.endsWith(".onnx") || name.endsWith(".onnx.data") -> TtsArtifactRole.ONNX_MODEL
                 name.endsWith(".gguf") -> TtsArtifactRole.GGUF_MODEL
-                (name.contains("voice") || lower.contains("/voices/") || lower.startsWith("voices/")) &&
+                (name.contains("voice") || lower.contains("/voices/") || lower.startsWith("voices/") ||
+                    lower.contains("/voice_styles/") || lower.startsWith("voice_styles/")) &&
                     (name.endsWith(".bin") || name.endsWith(".pt") || name.endsWith(".npy") || name.endsWith(".npz") || name.endsWith(".json")) ->
                     TtsArtifactRole.VOICE_DATA
                 (name.contains("speaker") || lower.contains("/speakers/") || lower.startsWith("speakers/")) &&
                     (name.endsWith(".bin") || name.endsWith(".json") || name.endsWith(".txt")) ->
                     TtsArtifactRole.VOICE_DATA
-                name.contains("tokenizer") || name.contains("vocab") || name.contains("tokens") || name.contains("phoneme") || name.contains("lexicon") || name.endsWith(".dic") ->
+                name.contains("tokenizer") || name.contains("vocab") || name.contains("tokens") ||
+                    name.contains("phoneme") || name.contains("lexicon") || name.contains("indexer") ||
+                    name.endsWith(".dic") ->
                     TtsArtifactRole.TOKENIZER
-                name.endsWith("config.json") || name.endsWith(".onnx.json") || name == "model.json" || name == "configuration.json" ->
+                name.endsWith("config.json") || name.endsWith(".onnx.json") ||
+                    name == "tts.json" || name == "model.json" || name == "configuration.json" ->
                     TtsArtifactRole.CONFIG
                 name == "readme.md" || name == "license" || name == "license.md" || name == ".gitattributes" ->
                     TtsArtifactRole.METADATA

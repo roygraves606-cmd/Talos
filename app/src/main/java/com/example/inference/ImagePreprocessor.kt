@@ -71,9 +71,7 @@ object ImagePreprocessor {
         val targetMax = maxDimension.coerceIn(MIN_MAX_DIMENSION, MAX_MAX_DIMENSION)
 
         // Step 1: Read raw bytes to calculate SHA-256 content hash
-        val rawBytes = context.contentResolver.openInputStream(imageUri)?.use { input ->
-            input.readBytes()
-        } ?: throw IllegalArgumentException("Cannot open input stream for image: $imageUri")
+        val rawBytes = readUriBytes(context, imageUri)
 
         val hash = sha256(rawBytes)
         val cached = memoryCache[hash]
@@ -186,6 +184,43 @@ object ImagePreprocessor {
         }
         directBuffer.rewind()
         return directBuffer
+    }
+
+    private fun readUriBytes(context: Context, imageUri: Uri): ByteArray {
+        if (imageUri.scheme == "file") {
+            val path = imageUri.path
+            if (!path.isNullOrBlank()) {
+                val f = File(path)
+                if (f.exists() && f.isFile) {
+                    return f.readBytes()
+                }
+            }
+        }
+        return context.contentResolver.openInputStream(imageUri)?.use { input ->
+            input.readBytes()
+        } ?: throw IllegalArgumentException("Cannot open input stream for image: $imageUri")
+    }
+
+    /**
+     * Copies a preprocessed JPEG into durable `filesDir/chat_images/` so persisted
+     * Room message attachments do not disappear when Android cleans `cacheDir`.
+     */
+    fun persistChatImage(context: Context, preprocessed: PreprocessedImage): File {
+        val dir = File(context.filesDir, "chat_images").apply { mkdirs() }
+        val dest = File(dir, "img_${preprocessed.contentHash.take(16)}.jpg")
+        if (!dest.exists() || dest.length() == 0L) {
+            preprocessed.cacheFile.copyTo(dest, overwrite = true)
+        }
+        return dest
+    }
+
+    fun saveBitmapToTempUri(context: Context, bitmap: Bitmap): Uri {
+        val dir = File(context.cacheDir, "vision_paste").apply { mkdirs() }
+        val out = File(dir, "paste_${System.currentTimeMillis()}.jpg")
+        FileOutputStream(out).use { fos ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+        }
+        return Uri.fromFile(out)
     }
 
     private fun decodeDimensions(file: File): Pair<Int, Int> {

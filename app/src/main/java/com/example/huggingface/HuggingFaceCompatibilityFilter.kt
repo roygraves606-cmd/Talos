@@ -5,6 +5,7 @@ import com.example.hardware.DeviceHardwareSnapshot
 import com.example.hardware.ModelCompatibilityManager
 import com.example.hardware.ModelSpecForCompatibility
 import com.example.hardware.RuntimeFormatSupport
+import com.example.inference.GgufMetadataReader
 import java.util.Locale
 
 /**
@@ -30,6 +31,29 @@ class HuggingFaceCompatibilityFilter(
         isCachedResult: Boolean = false
     ): HfDiscoveredModel {
         val splitGgufSiblings = dto.siblings.filter { isSplitGgufFile(it.rfilename) }
+
+        val companionMmprojFiles = dto.siblings
+            .filter { it.rfilename.isNotBlank() && isMmprojFile(it.rfilename) }
+            .filter { it.rfilename.lowercase(Locale.US).endsWith(".gguf") && !isSplitGgufFile(it.rfilename) }
+            .map { sibling ->
+                val name = sibling.rfilename
+                val size = sibling.lfs?.size ?: sibling.size ?: 0L
+                val sha = sibling.lfs?.sha256 ?: sibling.lfs?.oid
+                HfRepoFile(
+                    fileName = name,
+                    sizeBytes = size,
+                    sha256 = sha,
+                    isRunnableLiteRtLm = false,
+                    isWebOrNpuSpecific = false,
+                    formatLabel = "Vision Projector (mmproj)",
+                    isRunnableGguf = false,
+                    quantizationLabel = parseQuantizationFromText(name) ?: "MMPROJ"
+                )
+            }
+            .sortedWith(
+                compareBy<HfRepoFile> { mmprojPriority(it.fileName) }
+                    .thenBy { it.sizeBytes.takeIf { s -> s > 0L } ?: Long.MAX_VALUE }
+            )
 
         val rawFiles = dto.siblings
             .filter { it.rfilename.isNotBlank() }
@@ -201,11 +225,18 @@ class HuggingFaceCompatibilityFilter(
             alreadyDownloaded = alreadyDownloaded
         )
 
+        val selectedMmproj = selectBestCompanionMmproj(companionMmprojFiles, selectedFile, hardware)
+        val runtimeArchUnsupportedReason = if (effectiveFormat == RuntimeFormatSupport.GGUF) {
+            GgufMetadataReader.checkRuntimeArchitectureSupport(dto.gguf?.architecture, dto.id)
+        } else null
+
         val unsupportedReason: String? = when {
             isNonTextGen ->
                 "Non-text-generation model (${dto.pipelineTag ?: architecture}) is not supported for LLM chat."
             hasSplitOnlyFiles ->
                 "Split multi-part GGUF files (${splitGgufSiblings.size} parts) are not supported; choose a single-file GGUF repo."
+            runtimeArchUnsupportedReason != null ->
+                runtimeArchUnsupportedReason
             !effectiveFormat.directlyRunnableOnDevice -> when (effectiveFormat) {
                 RuntimeFormatSupport.SAFETENSORS ->
                     "Raw Safetensors weights cannot execute directly; choose a .litertlm or .gguf repo."
@@ -226,7 +257,11 @@ class HuggingFaceCompatibilityFilter(
         val isSupportedForDevice = unsupportedReason == null
 
         val conversionExplanation = unsupportedReason ?: when (effectiveFormat) {
-            RuntimeFormatSupport.GGUF -> "Runs via on-device llama.cpp engine."
+            RuntimeFormatSupport.GGUF -> if (selectedMmproj != null) {
+                "Runs via on-device llama.cpp + Vision (${selectedMmproj.fileName.substringAfterLast('/')})."
+            } else {
+                "Runs via on-device llama.cpp engine."
+            }
             RuntimeFormatSupport.LITERT_LM -> "Runs via on-device LiteRT-LM engine."
             else -> null
         }
@@ -260,7 +295,9 @@ class HuggingFaceCompatibilityFilter(
             unsupportedReason = unsupportedReason,
             hasSplitOnlyFiles = hasSplitOnlyFiles,
             spec = spec,
-            compatibility = compat
+            compatibility = compat,
+            companionMmprojFiles = companionMmprojFiles,
+            selectedMmprojFile = selectedMmproj
         )
     }
 
@@ -470,6 +507,31 @@ class HuggingFaceCompatibilityFilter(
             lower.contains("q8_0") -> 5
             else -> 6
         }
+    }
+
+    private fun mmprojPriority(fileName: String): Int {
+        val lower = fileName.lowercase(Locale.US)
+        return when {
+            lower.contains("q8_0") -> 0
+            lower.contains("f16") || lower.contains("fp16") -> 1
+            lower.contains("bf16") -> 2
+            lower.contains("f32") -> 4
+            else -> 3
+        }
+    }
+
+    private fun selectBestCompanionMmproj(
+        mmprojs: List<HfRepoFile>,
+        selectedFile: HfRepoFile?,
+        hardware: DeviceHardwareSnapshot
+    ): HfRepoFile? {
+        if (mmprojs.isEmpty() || selectedFile?.isRunnableGguf != true) return null
+        val availRam = hardware.availablePhysicalRamBytes
+        val fitting = mmprojs.filter { mm ->
+            mm.sizeBytes <= 0L || selectedFile.sizeBytes <= 0L ||
+                availRam <= 0L || (selectedFile.sizeBytes + mm.sizeBytes + 512L * 1024L * 1024L) <= availRam
+        }
+        return fitting.firstOrNull() ?: mmprojs.firstOrNull()
     }
 
     private fun inferParameterBillions(dto: HfModelSummaryDto, selectedFile: HfRepoFile?): Double? {

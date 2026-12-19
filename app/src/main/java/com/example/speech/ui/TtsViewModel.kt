@@ -17,6 +17,7 @@ import com.example.speech.models.TtsMetadataVerificationStatus
 import com.example.speech.models.TtsModelCategory
 import com.example.speech.models.TtsModelDownloadWorker
 import com.example.speech.models.TtsModelInstallState
+import com.example.speech.providers.OnnxModelConfigParser
 import com.example.speech.providers.OnnxRuntimeTtsProvider
 import com.example.speech.providers.SherpaOnnxTtsProvider
 import com.example.speech.settings.SpeechPreferences
@@ -235,14 +236,19 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 res
             } else {
-                val installed = findInstalledEntity(modelId)
-                if (installed == null) {
+                val initialInstalled = findInstalledEntity(modelId)
+                if (initialInstalled == null) {
                     val msg = "Model files are not installed locally."
                     _discoveryState.value = _discoveryState.value.copy(errorMessage = msg)
                     return Result.failure(IllegalStateException(msg))
                 }
-                val runtimeKind = runCatching { TtsRuntimeKind.valueOf(installed.runtimeKindName) }
+                val runtimeKind = runCatching { TtsRuntimeKind.valueOf(initialInstalled.runtimeKindName) }
                     .getOrDefault(TtsRuntimeKind.ONNX_RUNTIME)
+                val installed = if (runtimeKind == TtsRuntimeKind.ONNX_RUNTIME) {
+                    repairIncompleteTtsPackIfNeeded(initialInstalled)
+                } else {
+                    initialInstalled
+                }
                 val provider = when (runtimeKind) {
                     TtsRuntimeKind.SHERPA_ONNX -> SherpaOnnxTtsProvider(
                         id = installed.id,
@@ -719,5 +725,103 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun findInstalledEntity(modelId: String): InstalledTtsModelEntity? {
         return ttsModelManager.installedEntities.first().firstOrNull { it.id == modelId }
+    }
+
+    /**
+     * Repairs already-downloaded ONNX TTS directories (such as `supertonic-3` downloaded before
+     * `tts.json`, `unicode_indexer.json`, and `voice_styles/<voice>.json` classification was added)
+     * by fetching missing companion metadata/voice files directly into [InstalledTtsModelEntity.installDirPath].
+     */
+    private suspend fun repairIncompleteTtsPackIfNeeded(
+        installed: InstalledTtsModelEntity
+    ): InstalledTtsModelEntity {
+        val installDir = java.io.File(installed.installDirPath)
+        if (!installDir.isDirectory) return installed
+        val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            OnnxModelConfigParser.parseDirectory(installDir)
+        }
+        val needsCompanionRepair = parsed.isIncompleteSupertonicPack || parsed.configFilePath == null
+        if (!needsCompanionRepair) return installed
+
+        val inspected = hfTtsRepository.inspectRepository(installed.repoId).getOrNull() ?: return installed
+        val missingEntries = inspected.downloadFiles.filter { entry ->
+            val target = runCatching {
+                com.example.speech.models.TTSModelVerifier.resolveSafeFile(installDir, entry.path)
+            }.getOrNull() ?: return@filter false
+            !target.isFile || target.length() <= 0L ||
+                (entry.sizeBytes != null && entry.sizeBytes > 0L && target.length() != entry.sizeBytes)
+        }
+        if (missingEntries.isEmpty()) return installed
+
+        _discoveryState.value = _discoveryState.value.copy(
+            statusMessage = "Downloading ${missingEntries.size} missing metadata/voice file(s) for ${installed.displayName}…",
+            errorMessage = null
+        )
+
+        val repaired = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val hfToken = runCatching {
+                com.example.security.KeystoreCryptoManager(app).getSecret(com.example.security.KeystoreCryptoManager.KEY_HF_TOKEN)
+            }.getOrNull()
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+
+            var anyDownloaded = false
+            for (entry in missingEntries) {
+                val dest = runCatching {
+                    com.example.speech.models.TTSModelVerifier.resolveSafeFile(installDir, entry.path)
+                }.getOrNull() ?: continue
+                dest.parentFile?.mkdirs()
+                val reqBuilder = okhttp3.Request.Builder()
+                    .url(TtsModelDownloadWorker.buildResolveUrl(installed.repoId, entry.path))
+                if (!hfToken.isNullOrBlank()) {
+                    reqBuilder.addHeader("Authorization", "Bearer $hfToken")
+                }
+                val tmp = java.io.File("${dest.absolutePath}.part")
+                runCatching {
+                    client.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            resp.body?.byteStream()?.use { input ->
+                                tmp.outputStream().use { out -> input.copyTo(out) }
+                            }
+                            if (tmp.length() > 0L) {
+                                if (!tmp.renameTo(dest)) {
+                                    tmp.copyTo(dest, overwrite = true)
+                                    tmp.delete()
+                                }
+                                anyDownloaded = true
+                            }
+                        }
+                    }
+                }
+                if (tmp.exists()) tmp.delete()
+            }
+            anyDownloaded
+        }
+
+        if (!repaired) return installed
+
+        val newManifestJson = inspected.manifestToJson()
+        val verification = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.example.speech.models.TTSModelVerifier.verifyInstalledModel(
+                installDir,
+                com.example.speech.models.TTSModelVerifier.parseManifestJson(newManifestJson)
+            )
+        }
+        val repairedConfig = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            OnnxModelConfigParser.parseDirectory(installDir)
+        }
+        val updated = installed.copy(
+            totalSizeBytes = if (verification.verifiedTotalBytes > 0L) verification.verifiedTotalBytes else installed.totalSizeBytes,
+            voiceCount = repairedConfig.speakers.size.takeIf { it > 0 } ?: installed.voiceCount,
+            sha256AllVerified = verification.allChecksumsVerified,
+            sha256PartialVerified = verification.anyChecksumVerified,
+            manifestJson = newManifestJson,
+            offlineReady = verification.offlineReady
+        )
+        ttsModelManager.updateInstalledEntity(updated)
+        return updated
     }
 }

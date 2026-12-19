@@ -1157,6 +1157,7 @@ class LiteRtLmInferenceEngine(
             attempts++
         }
         llamaCppRunner.unload()
+        ImagePreprocessor.clearCache()
         useLlamaCppRuntime = false
         useRawSessionMode = false
         activeArchitectureHint = ""
@@ -1185,13 +1186,26 @@ class LiteRtLmInferenceEngine(
         @Suppress("DEPRECATION")
         val critical = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        @Suppress("DEPRECATION")
+        val low = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        if (low && !critical) {
+            ImagePreprocessor.clearCache()
+            if (_state.value.isReady) {
+                _state.update {
+                    it.copy(
+                        memoryPressureWarning = "Low memory (level $level): cleared cached vision buffers."
+                    )
+                }
+            }
+        }
         if (critical) {
+            ImagePreprocessor.clearCache()
             stopGeneration()
             scope.launch {
                 if (_state.value.isLoading) return@launch
                 if (_state.value.isGenerating && !hardwareDetector.isMemoryCritical()) return@launch
                 mutex.withLock {
-                    if (_state.value.isReady || engine != null) {
+                    if (_state.value.isReady || engine != null || useLlamaCppRuntime) {
                         releaseInternalLocked()
                         _state.update {
                             it.copy(

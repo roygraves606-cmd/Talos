@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -97,6 +98,12 @@ data class VisionDebugOverlay(
     val totalTokens: Int = 0
 )
 
+data class StagedFileAttachment(
+    val name: String,
+    val contentText: String,
+    val sizeBytes: Long
+)
+
 data class ChatUiState(
     val activeConversationId: Long? = null,
     val streamingReply: String = "",
@@ -114,6 +121,7 @@ data class ChatUiState(
     val stagedImageUri: Uri? = null,
     val stagedImagePath: String? = null,
     val stagedImageState: com.example.inference.StagedImageState = com.example.inference.StagedImageState.Idle,
+    val stagedFile: StagedFileAttachment? = null,
     val debugOverlay: VisionDebugOverlay? = null
 )
 
@@ -361,10 +369,20 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 else -> com.example.hardware.RuntimeFormatSupport.UNSUPPORTED
             }
         }
+        val ggufHeader = if (runtimeFormat == com.example.hardware.RuntimeFormatSupport.GGUF && localFile.exists()) {
+            com.example.inference.GgufMetadataReader.read(localFile)
+        } else null
+        val unsupportedGgufReason = if (runtimeFormat == com.example.hardware.RuntimeFormatSupport.GGUF) {
+            com.example.inference.GgufMetadataReader.checkRuntimeArchitectureSupport(
+                architecture = ggufHeader?.architecture,
+                modelNameOrId = "${model.repoId} ${model.fileName}"
+            )
+        } else null
+
         val spec = com.example.hardware.ModelSpecForCompatibility(
             modelId = model.repoId,
             displayName = model.displayName,
-            architecture = model.architecture,
+            architecture = ggufHeader?.architecture ?: model.architecture,
             parameterBillions = model.parameterBillions.takeIf { it > 0.0 },
             quantization = model.quantization,
             weightSizeBytes = model.fileSizeBytes,
@@ -374,7 +392,16 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             requiresConversion = !runtimeFormat.directlyRunnableOnDevice,
             supportsGpuBackend = if (runtimeFormat == com.example.hardware.RuntimeFormatSupport.GGUF) false else model.supportsGpu
         )
-        return app.compatibilityManager.evaluate(spec, _hardware.value, alreadyDownloaded = true)
+        val baseReport = app.compatibilityManager.evaluate(spec, _hardware.value, alreadyDownloaded = true)
+        return if (unsupportedGgufReason != null) {
+            baseReport.copy(
+                tier = CompatibilityTier.RED,
+                canRunOnDevice = false,
+                reasons = (listOf(unsupportedGgufReason) + baseReport.reasons).distinct()
+            )
+        } else {
+            baseReport
+        }
     }
 
     // ---- Hugging Face Search & Downloads ----
@@ -616,10 +643,24 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun downloadMissingMmproj(model: DownloadedModelEntity) {
+        viewModelScope.launch {
+            val res = app.downloadManager.enqueueMissingMmprojForDownloaded(
+                model = model,
+                offlineMode = preferences.value.offlineMode
+            )
+            res.fold(
+                onSuccess = { msg -> _snackbarMessage.value = msg },
+                onFailure = { err -> _snackbarMessage.value = err.message ?: "Failed to fetch vision projector (mmproj)." }
+            )
+        }
+    }
+
     fun deleteDownloadedModel(model: DownloadedModelEntity) {
         viewModelScope.launch {
             if (inferenceState.value.activeModel?.repoId == model.repoId) {
                 app.inferenceEngine.unloadModel()
+                resetVisionUiState()
             }
             app.downloadManager.deleteModel(model)
             refreshHardware()
@@ -629,7 +670,11 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
 
     // ---- LiteRT-LM Model Loading & Offline Chat ----
 
-    fun loadModel(model: DownloadedModelEntity, preferredBackend: InferenceBackendCapability? = null) {
+    fun loadModel(
+        model: DownloadedModelEntity,
+        preferredBackend: InferenceBackendCapability? = null,
+        forceVisionEnabled: Boolean? = null
+    ) {
         loadModelJob?.cancel()
         app.inferenceEngine.clearError()
         _chatUi.update { it.copy(error = null) }
@@ -656,15 +701,30 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 else -> false
             }
 
-            val chosenMmproj = if (format == DetectedModelFormat.Gguf && _chatUi.value.visionEnabled) {
-                _chatUi.value.selectedMmprojPath?.let { File(it) } ?: com.example.inference.LlamaCppRunner.findMatchingMmproj(modelFile)
+            val isSameModel = inferenceState.value.activeModel?.localPath == model.localPath
+            val resolvedVisionEnabled = when {
+                !hasVisionCapability -> false
+                forceVisionEnabled != null -> forceVisionEnabled
+                isSameModel -> _chatUi.value.visionEnabled
+                else -> true
+            }
+
+            val currentSelectedValid = _chatUi.value.selectedMmprojPath
+                ?.takeIf { availableMmprojs.contains(it) }
+            val defaultMmprojPath = currentSelectedValid
+                ?: com.example.inference.LlamaCppRunner.findMatchingMmproj(modelFile)?.absolutePath
+                ?: availableMmprojs.firstOrNull()
+
+            val chosenMmproj = if (format == DetectedModelFormat.Gguf && resolvedVisionEnabled) {
+                defaultMmprojPath?.let { File(it) }
             } else null
 
             _chatUi.update {
                 it.copy(
                     supportsVision = hasVisionCapability,
+                    visionEnabled = resolvedVisionEnabled,
                     availableMmprojs = availableMmprojs,
-                    selectedMmprojPath = chosenMmproj?.absolutePath ?: it.selectedMmprojPath
+                    selectedMmprojPath = defaultMmprojPath
                 )
             }
 
@@ -677,7 +737,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                     _chatUi.update { it.copy(error = null) }
                     val loadMs = inferenceState.value.metrics.lastLoadTimeMs
                     val timeHint = if (loadMs > 0L) " (${"%.1f".format(loadMs / 1000.0)}s)" else ""
-                    _snackbarMessage.value = "Loaded ${model.displayName} on ${backend.label}$timeHint"
+                    val visionHint = if (resolvedVisionEnabled) " · Vision ON" else ""
+                    _snackbarMessage.value = "Loaded ${model.displayName} on ${backend.label}$visionHint$timeHint"
                 },
                 onFailure = { err ->
                     _snackbarMessage.value = err.message ?: "Model load failed"
@@ -690,8 +751,25 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch {
             app.inferenceEngine.unloadModel()
             app.preferencesRepository.setActiveModelRepoId(null)
+            resetVisionUiState()
             refreshHardware()
             _snackbarMessage.value = "Model unloaded and RAM released."
+        }
+    }
+
+    private fun resetVisionUiState() {
+        _chatUi.update {
+            it.copy(
+                supportsVision = false,
+                visionEnabled = false,
+                availableMmprojs = emptyList(),
+                selectedMmprojPath = null,
+                stagedImageUri = null,
+                stagedImagePath = null,
+                stagedImageState = com.example.inference.StagedImageState.Idle,
+                stagedFile = null,
+                debugOverlay = null
+            )
         }
     }
 
@@ -974,15 +1052,18 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         _chatUi.update {
             it.copy(
                 stagedImageUri = uri,
-                stagedImageState = com.example.inference.StagedImageState.Preparing("Preprocessing image…")
+                stagedImagePath = null,
+                stagedImageState = com.example.inference.StagedImageState.Preparing("Preparing image…"),
+                error = null
             )
         }
         viewModelScope.launch(Dispatchers.IO + vmExceptionHandler) {
             try {
                 val preprocessed = com.example.inference.ImagePreprocessor.preprocess(app, uri)
+                val durableFile = com.example.inference.ImagePreprocessor.persistChatImage(app, preprocessed)
                 _chatUi.update {
                     it.copy(
-                        stagedImagePath = preprocessed.cacheFile.absolutePath,
+                        stagedImagePath = durableFile.absolutePath,
                         stagedImageState = com.example.inference.StagedImageState.Ready(preprocessed),
                         debugOverlay = VisionDebugOverlay(imageDecodeMs = preprocessed.decodeMs)
                     )
@@ -990,7 +1071,9 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             } catch (t: Throwable) {
                 _chatUi.update {
                     it.copy(
-                        stagedImageState = com.example.inference.StagedImageState.Error(t.message ?: "Failed to preprocess image")
+                        stagedImagePath = null,
+                        stagedImageState = com.example.inference.StagedImageState.Error(t.message ?: "Failed to prepare image"),
+                        error = "Failed to attach image: ${t.message ?: t::class.java.simpleName}"
                     )
                 }
             }
@@ -1004,6 +1087,105 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 stagedImagePath = null,
                 stagedImageState = com.example.inference.StagedImageState.Idle
             )
+        }
+    }
+
+    fun stageFileForChat(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO + vmExceptionHandler) {
+            val mime = runCatching { app.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
+            val meta = queryUriMetadata(uri)
+            val displayName = meta.first
+            val sizeBytes = meta.second
+            val lowerName = displayName.lowercase()
+
+            if (mime.startsWith("image/") ||
+                lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
+                lowerName.endsWith(".png") || lowerName.endsWith(".webp") ||
+                lowerName.endsWith(".bmp") || lowerName.endsWith(".gif")
+            ) {
+                stageImageForChat(uri)
+                return@launch
+            }
+
+            try {
+                val extracted = extractFileAttachmentText(uri, displayName, mime)
+                if (extracted.isBlank()) {
+                    _chatUi.update { it.copy(error = "Selected file '$displayName' contains no readable text.") }
+                    return@launch
+                }
+                val clipped = if (extracted.length > MAX_ATTACHED_FILE_CHARS) {
+                    extracted.take(MAX_ATTACHED_FILE_CHARS) + "\n...[truncated]"
+                } else {
+                    extracted
+                }
+                _chatUi.update {
+                    it.copy(
+                        stagedFile = StagedFileAttachment(
+                            name = displayName,
+                            contentText = clipped,
+                            sizeBytes = sizeBytes
+                        ),
+                        error = null
+                    )
+                }
+            } catch (t: Throwable) {
+                _chatUi.update {
+                    it.copy(error = "Could not read '$displayName': ${t.message ?: t::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    fun removeStagedFile() {
+        _chatUi.update { it.copy(stagedFile = null) }
+    }
+
+    private fun queryUriMetadata(uri: Uri): Pair<String, Long> {
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
+        var size = 0L
+        runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !c.isNull(nameIdx)) name = c.getString(nameIdx)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                }
+            }
+        }
+        return name to size
+    }
+
+    private fun extractFileAttachmentText(uri: Uri, name: String, mime: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        val tempFile = File(app.cacheDir, "chat_attach_${System.currentTimeMillis()}.$ext")
+        try {
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                tempFile.outputStream().use { out -> input.copyTo(out) }
+            } ?: error("Cannot open selected file.")
+
+            return when {
+                ext == "pdf" || mime == "application/pdf" ->
+                    app.pdfEngine.extractText(tempFile)
+                ext == "docx" || mime.contains("wordprocessingml") ->
+                    app.wordEngine.readParagraphs(tempFile).joinToString("\n\n")
+                ext == "xlsx" || mime.contains("spreadsheetml") ->
+                    app.excelEngine.readWorkbook(tempFile).joinToString("\n\n") { sheet ->
+                        "Sheet: ${sheet.name}\n" + sheet.rows.joinToString("\n") { r ->
+                            r.joinToString(" | ") { it.value }
+                        }
+                    }
+                else -> {
+                    val bytes = tempFile.readBytes().take(64 * 1024).toByteArray()
+                    val binaryBytes = bytes.count { it == 0.toByte() }
+                    if (binaryBytes > 8) {
+                        error("Binary file format '.$ext' is not readable as text or image.")
+                    }
+                    bytes.toString(Charsets.UTF_8)
+                }
+            }
+        } finally {
+            runCatching { tempFile.delete() }
         }
     }
 
@@ -1023,19 +1205,38 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                 _chatUi.update { it.copy(error = safety.warningMessage) }
             }
         }
+        val prev = _chatUi.value.visionEnabled
         _chatUi.update { it.copy(visionEnabled = enabled) }
+        if (prev != enabled && activeModel != null && inferenceState.value.isReady && !inferenceState.value.isGenerating &&
+            ModelHeaderDetector.detect(File(activeModel.localPath)) == DetectedModelFormat.Gguf
+        ) {
+            loadModel(activeModel, null, forceVisionEnabled = enabled)
+        }
     }
 
     fun selectMmproj(path: String) {
+        val prev = _chatUi.value.selectedMmprojPath
         _chatUi.update { it.copy(selectedMmprojPath = path) }
+        val activeModel = inferenceState.value.activeModel
+        if (prev != path && _chatUi.value.visionEnabled && activeModel != null &&
+            inferenceState.value.isReady && !inferenceState.value.isGenerating
+        ) {
+            loadModel(activeModel, null, forceVisionEnabled = true)
+        }
     }
 
     fun sendChatMessage(text: String) {
         val trimmed = text.trim()
-        val attachedImagePath = _chatUi.value.stagedImagePath
-        val decodeDurationMs = (_chatUi.value.stagedImageState as? com.example.inference.StagedImageState.Ready)?.preprocessed?.decodeMs ?: 0L
+        val uiSnapshot = _chatUi.value
+        val attachedImagePath = uiSnapshot.stagedImagePath
+        val attachedFile = uiSnapshot.stagedFile
+        val decodeDurationMs = (uiSnapshot.stagedImageState as? com.example.inference.StagedImageState.Ready)?.preprocessed?.decodeMs ?: 0L
 
-        if (trimmed.isEmpty() && attachedImagePath == null) return
+        if (uiSnapshot.stagedImageState is com.example.inference.StagedImageState.Preparing) {
+            _chatUi.update { it.copy(error = "Image is still preparing — wait a second and tap Send again.") }
+            return
+        }
+        if (trimmed.isEmpty() && attachedImagePath == null && attachedFile == null) return
         if (inferenceState.value.isGenerating) {
             runCatching { Log.w("LocalMindChat", "sendChatMessage rejected: previous generation still active") }
             _chatUi.update {
@@ -1054,12 +1255,13 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
-        // Clear staged image immediately on send so composer returns to clean input
+        // Clear staged attachments immediately on send so composer returns to clean input
         _chatUi.update {
             it.copy(
                 stagedImageUri = null,
                 stagedImagePath = null,
-                stagedImageState = com.example.inference.StagedImageState.Idle
+                stagedImageState = com.example.inference.StagedImageState.Idle,
+                stagedFile = null
             )
         }
 
@@ -1067,7 +1269,31 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
         chatJob?.cancel()
         val startMs = System.currentTimeMillis()
         val accumulator = StringBuilder()
-        val effectiveText = trimmed.ifEmpty { "Describe this image." }
+        val userDisplayText = buildString {
+            if (attachedFile != null) {
+                append("[Attached File: ${attachedFile.name}]")
+                if (trimmed.isNotEmpty()) append('\n')
+            }
+            if (trimmed.isNotEmpty()) {
+                append(trimmed)
+            } else if (attachedImagePath != null && attachedFile == null) {
+                append("Describe this image.")
+            }
+        }
+        val effectiveText = buildString {
+            if (attachedFile != null) {
+                append("[Attached File: ${attachedFile.name}]\n")
+                append(attachedFile.contentText)
+                append("\n\n")
+            }
+            append(trimmed.ifEmpty {
+                when {
+                    attachedImagePath != null -> "Describe this image."
+                    attachedFile != null -> "Summarize or analyze the attached file above."
+                    else -> ""
+                }
+            })
+        }
 
         chatJob = viewModelScope.launch(vmExceptionHandler) {
             var activeCid = _chatUi.value.activeConversationId
@@ -1113,13 +1339,13 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
                         ChatMessageEntity(
                             conversationId = resolvedCid,
                             role = "user",
-                            content = effectiveText,
+                            content = userDisplayText,
                             imagePath = attachedImagePath,
                             createdAtMs = now
                         )
                     )
                     if (priorMessages.none { !it.isHidden } && conv?.characterId == null) {
-                        db.conversationDao().updateTitleAndTime(resolvedCid, effectiveText.take(36), now)
+                        db.conversationDao().updateTitleAndTime(resolvedCid, userDisplayText.take(36), now)
                     }
                 }
 
@@ -1958,6 +2184,8 @@ class WorkstationViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     companion object {
+        private const val MAX_ATTACHED_FILE_CHARS = 6000
+
         /**
          * Builds the effective prompt sent to the offline LLM, preserving both:
          * - Lorebook entries triggered by recent visible or hidden character messages

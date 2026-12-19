@@ -489,8 +489,107 @@ class ModelDownloadManager(
                 contextLength = resolvedModel.contextLength ?: 4096,
                 supportsGpu = resolvedModel.spec.supportsGpuBackend
             )
+
+            if (artifact.isRunnableGguf) {
+                resolvedModel.selectedMmprojFile?.let { mmproj ->
+                    enqueueCompanionMmprojIfNeeded(
+                        repoId = resolvedModel.repoId,
+                        mmproj = mmproj,
+                        targetDir = safeRepoDir,
+                        displayName = "${resolvedModel.displayName} (Vision mmproj)",
+                        architecture = resolvedModel.architecture,
+                        license = resolvedModel.license,
+                        contextLength = resolvedModel.contextLength ?: 4096
+                    )
+                }
+            }
             Result.success(downloadId)
         }
+
+    suspend fun enqueueMissingMmprojForDownloaded(
+        model: DownloadedModelEntity,
+        offlineMode: Boolean
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (offlineMode) {
+            return@withContext Result.failure(IllegalStateException("Offline Mode blocks downloading companion mmproj."))
+        }
+        val modelFile = File(model.localPath)
+        val existing = com.example.inference.LlamaCppRunner.findAvailableMmprojs(modelFile)
+        if (existing.isNotEmpty()) {
+            return@withContext Result.success("Vision projector '${existing.first().name}' is already on device.")
+        }
+        if (model.repoId.startsWith("ollama/")) {
+            return@withContext Result.failure(IllegalStateException("Ollama blobs bundle weights separately; search Hugging Face for a GGUF repo with mmproj."))
+        }
+        val inspected = inspectModelDetails(
+            repoId = model.repoId,
+            offlineMode = false,
+            preferredFileName = model.fileName,
+            forceRefresh = true
+        ).getOrElse { err ->
+            return@withContext Result.failure(
+                IllegalStateException("Could not inspect ${model.repoId} for mmproj: ${err.message}")
+            )
+        }
+        val mmproj = inspected.selectedMmprojFile ?: inspected.companionMmprojFiles.firstOrNull()
+            ?: return@withContext Result.failure(
+                IllegalStateException("No companion mmproj GGUF file found in ${model.repoId}.")
+            )
+        val targetDir = modelFile.parentFile ?: File(modelsDir, model.repoId.replace('/', '_')).apply { mkdirs() }
+        val queued = enqueueCompanionMmprojIfNeeded(
+            repoId = model.repoId,
+            mmproj = mmproj,
+            targetDir = targetDir,
+            displayName = "${model.displayName} (Vision mmproj)",
+            architecture = model.architecture,
+            license = model.license,
+            contextLength = model.contextLength
+        )
+        if (queued) {
+            Result.success("Downloading vision projector: ${File(mmproj.fileName).name}")
+        } else {
+            Result.success("Vision projector '${File(mmproj.fileName).name}' is already ready.")
+        }
+    }
+
+    private suspend fun enqueueCompanionMmprojIfNeeded(
+        repoId: String,
+        mmproj: HfRepoFile,
+        targetDir: File,
+        displayName: String,
+        architecture: String,
+        license: String,
+        contextLength: Int
+    ): Boolean {
+        val safeMmprojName = File(mmproj.fileName).name
+        val destFile = File(targetDir, safeMmprojName)
+        if (destFile.exists() && destFile.length() > 0L) {
+            val sizeMatches = mmproj.sizeBytes <= 0L || destFile.length() == mmproj.sizeBytes
+            val headerOk = ModelHeaderDetector.detect(destFile) == DetectedModelFormat.Gguf
+            if (sizeMatches && headerOk) return false
+            destFile.delete()
+        }
+        val downloadId = "$repoId::$safeMmprojName"
+        val downloadUrl = "https://huggingface.co/$repoId/resolve/main/${mmproj.fileName}"
+        enqueueWorkerDownload(
+            downloadId = downloadId,
+            repoId = repoId,
+            fileName = safeMmprojName,
+            downloadUrl = downloadUrl,
+            destFile = destFile,
+            expectedSha256 = mmproj.sha256,
+            expectedBytes = mmproj.sizeBytes,
+            displayName = displayName,
+            architecture = architecture,
+            paramBillions = 0.0,
+            quantization = mmproj.quantizationLabel ?: "MMPROJ",
+            license = license,
+            contextLength = contextLength,
+            supportsGpu = false,
+            isCompanionFile = true
+        )
+        return true
+    }
 
     // ---- Ollama Registry Source ----
 
@@ -611,7 +710,8 @@ class ModelDownloadManager(
         quantization: String,
         license: String,
         contextLength: Int,
-        supportsGpu: Boolean
+        supportsGpu: Boolean,
+        isCompanionFile: Boolean = false
     ) {
         val input = Data.Builder()
             .putString(ModelDownloadWorker.KEY_DOWNLOAD_ID, downloadId)
@@ -628,6 +728,7 @@ class ModelDownloadManager(
             .putString(ModelDownloadWorker.KEY_LICENSE, license)
             .putInt(ModelDownloadWorker.KEY_CONTEXT_LENGTH, contextLength)
             .putBoolean(ModelDownloadWorker.KEY_SUPPORTS_GPU, supportsGpu)
+            .putBoolean(ModelDownloadWorker.KEY_IS_COMPANION_FILE, isCompanionFile)
             .build()
 
         val request = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
@@ -696,6 +797,7 @@ class ModelDownloadManager(
                 .putString(ModelDownloadWorker.KEY_DISPLAY_NAME, displayName)
                 .putString(ModelDownloadWorker.KEY_QUANTIZATION, inferredQuant)
                 .putBoolean(ModelDownloadWorker.KEY_SUPPORTS_GPU, !isGguf)
+                .putBoolean(ModelDownloadWorker.KEY_IS_COMPANION_FILE, HuggingFaceCompatibilityFilter.isMmprojFile(history.fileName))
                 .build()
 
             val request = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
@@ -740,8 +842,24 @@ class ModelDownloadManager(
         file.delete()
         File("${entity.localPath}.part").delete()
         file.parentFile?.let { parent ->
-            if (parent.isDirectory && parent.listFiles().isNullOrEmpty() && parent != modelsDir) {
-                parent.delete()
+            if (parent.isDirectory && parent != modelsDir) {
+                val remainingPrimaryModels = parent.listFiles()?.any { candidate ->
+                    candidate.isFile &&
+                        (candidate.name.endsWith(".gguf", ignoreCase = true) ||
+                            candidate.name.endsWith(".litertlm", ignoreCase = true)) &&
+                        !HuggingFaceCompatibilityFilter.isMmprojFile(candidate.name)
+                } ?: false
+                if (!remainingPrimaryModels) {
+                    parent.listFiles()?.forEach { orphan ->
+                        if (orphan.isFile && HuggingFaceCompatibilityFilter.isMmprojFile(orphan.name)) {
+                            orphan.delete()
+                            File("${orphan.absolutePath}.part").delete()
+                        }
+                    }
+                }
+                if (parent.listFiles().isNullOrEmpty()) {
+                    parent.delete()
+                }
             }
         }
         database.downloadedModelDao().deleteByRepoId(entity.repoId)
@@ -925,9 +1043,6 @@ class ModelDownloadManager(
     ): HfModelSummaryDto {
         val fileSiblings = treeEntries
             .filter { it.type.equals("file", ignoreCase = true) && it.path.isNotBlank() }
-            .filterNot { entry ->
-                HuggingFaceCompatibilityFilter.isMmprojFile(entry.path)
-            }
             .map { entry ->
                 val resolvedSize = entry.lfs?.size ?: entry.size
                 val resolvedSha = entry.lfs?.sha256 ?: entry.lfs?.oid

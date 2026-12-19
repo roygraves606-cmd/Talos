@@ -145,7 +145,9 @@ data class HfDiscoveredModel(
     val unsupportedReason: String? = null,
     val hasSplitOnlyFiles: Boolean = false,
     val spec: ModelSpecForCompatibility,
-    val compatibility: CompatibilityReport? = null
+    val compatibility: CompatibilityReport? = null,
+    val companionMmprojFiles: List<HfRepoFile> = emptyList(),
+    val selectedMmprojFile: HfRepoFile? = null
 )
 
 enum class ModelSortOption(val label: String, val apiSortValue: String) {

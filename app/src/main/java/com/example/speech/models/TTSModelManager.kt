@@ -30,6 +30,12 @@ class TTSModelManager(
         }
     }
 
+    suspend fun updateInstalledEntity(entity: InstalledTtsModelEntity) {
+        withContext(Dispatchers.IO) {
+            installedDao.upsert(entity)
+        }
+    }
+
     suspend fun verifyInstalled(modelId: String): Result<TtsVerificationResult> = withContext(Dispatchers.IO) {
         runCatching {
             val entity = installedDao.getById(modelId)

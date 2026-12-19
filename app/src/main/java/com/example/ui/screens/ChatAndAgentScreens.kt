@@ -12,9 +12,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +67,9 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -69,6 +77,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -127,7 +137,7 @@ import com.example.ui.theme.LocalRoleplayDarkTheme
 import com.example.ui.theme.RoleplayActionColorPreset
 import java.io.File
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun AiChatScreen(
     chatState: ChatUiState,
@@ -173,6 +183,8 @@ fun AiChatScreen(
     onOpenVoiceStore: (() -> Unit)? = null,
     onStageImage: (Uri) -> Unit = {},
     onRemoveStagedImage: () -> Unit = {},
+    onStageFile: (Uri) -> Unit = {},
+    onRemoveStagedFile: () -> Unit = {},
     onToggleVision: (Boolean) -> Unit = {},
     onSelectMmproj: (String) -> Unit = {}
 ) {
@@ -1261,12 +1273,179 @@ fun AiChatScreen(
             }
         }
 
-        // Staged Image Preview Thumbnail above composer
+        // Staged Image & File Attachment Previews + Pickers + Paste Handler
+        var showAttachMenu by remember { mutableStateOf(false) }
+        var clipboardNotice by remember { mutableStateOf<String?>(null) }
+
         val photoPickerLauncher = rememberLauncherForActivityResult(
-            contract = androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()
+            contract = ActivityResultContracts.PickVisualMedia()
         ) { uri ->
             if (uri != null) {
+                clipboardNotice = null
                 onStageImage(uri)
+            }
+        }
+        val legacyImagePickerLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) {
+                clipboardNotice = null
+                onStageImage(uri)
+            }
+        }
+        val openDocumentLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                clipboardNotice = null
+                onStageFile(uri)
+            }
+        }
+
+        fun launchImagePicker() {
+            runCatching {
+                photoPickerLauncher.launch(
+                    androidx.activity.result.PickVisualMediaRequest(
+                        ActivityResultContracts.PickVisualMedia.ImageOnly
+                    )
+                )
+            }.onFailure {
+                runCatching { legacyImagePickerLauncher.launch("image/*") }
+            }
+        }
+
+        fun extractImageUriFromClipData(clipData: ClipData?): Uri? {
+            if (clipData == null || clipData.itemCount == 0) return null
+            val desc = clipData.description
+            val clipLooksLikeImage = (0 until desc.mimeTypeCount).any { idx ->
+                desc.getMimeType(idx).startsWith("image/", ignoreCase = true)
+            }
+            for (i in 0 until clipData.itemCount) {
+                val uri = clipData.getItemAt(i)?.uri ?: continue
+                val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+                if (clipLooksLikeImage || mime.startsWith("image/", ignoreCase = true)) {
+                    return uri
+                }
+            }
+            return null
+        }
+
+        fun pasteImageFromClipboard() {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip
+            val imageUri = extractImageUriFromClipData(clip)
+            if (imageUri != null) {
+                clipboardNotice = null
+                onStageImage(imageUri)
+            } else {
+                clipboardNotice = "No image found in clipboard. Copy an image first or use Attach Image."
+            }
+        }
+
+        val receiveContentListener = remember {
+            ReceiveContentListener { transferableContent ->
+                val clip = transferableContent.clipEntry.clipData
+                val imageUri = extractImageUriFromClipData(clip)
+                if (imageUri != null || transferableContent.hasMediaType(MediaType.Image)) {
+                    val fallbackUri = imageUri ?: (0 until clip.itemCount).firstNotNullOfOrNull { clip.getItemAt(it)?.uri }
+                    if (fallbackUri != null) {
+                        clipboardNotice = null
+                        onStageImage(fallbackUri)
+                        return@ReceiveContentListener null
+                    }
+                }
+                transferableContent
+            }
+        }
+
+        AnimatedVisibility(
+            visible = clipboardNotice != null,
+            enter = fadeIn(tween(150)) + expandVertically(tween(150)),
+            exit = fadeOut(tween(150)) + shrinkVertically(tween(150))
+        ) {
+            clipboardNotice?.let { notice ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = notice,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { clipboardNotice = null },
+                            modifier = Modifier.testTag("dismiss_clipboard_notice_btn")
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Dismiss clipboard notice", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = chatState.stagedFile != null,
+            enter = fadeIn(tween(200)) + expandVertically(tween(200)),
+            exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+        ) {
+            chatState.stagedFile?.let { stagedFile ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                        .testTag("staged_file_preview")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Description,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stagedFile.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Attached text (${stagedFile.contentText.length} chars)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = onRemoveStagedFile,
+                            modifier = Modifier.testTag("remove_staged_file_btn")
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Remove attached file",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -1363,13 +1542,7 @@ fun AiChatScreen(
                 verticalAlignment = Alignment.Bottom
             ) {
                 IconButton(
-                    onClick = {
-                        photoPickerLauncher.launch(
-                            androidx.activity.result.PickVisualMediaRequest(
-                                androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
-                            )
-                        )
-                    },
+                    onClick = { launchImagePicker() },
                     modifier = Modifier
                         .padding(bottom = 2.dp)
                         .testTag("chat_attach_image_btn")
@@ -1383,6 +1556,54 @@ fun AiChatScreen(
                             MaterialTheme.colorScheme.onSurfaceVariant
                         }
                     )
+                }
+                Box(modifier = Modifier.padding(bottom = 2.dp)) {
+                    IconButton(
+                        onClick = { showAttachMenu = true },
+                        modifier = Modifier.testTag("chat_attach_more_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AttachFile,
+                            contentDescription = "Attach file or paste clipboard image",
+                            tint = if (chatState.stagedFile != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showAttachMenu,
+                        onDismissRequest = { showAttachMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Attach Image") },
+                            leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) },
+                            onClick = {
+                                showAttachMenu = false
+                                launchImagePicker()
+                            },
+                            modifier = Modifier.testTag("attach_menu_image")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Paste Image from Clipboard") },
+                            leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null) },
+                            onClick = {
+                                showAttachMenu = false
+                                pasteImageFromClipboard()
+                            },
+                            modifier = Modifier.testTag("attach_menu_paste_image")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Attach File (TXT, JSON, PDF, DOCX)") },
+                            leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
+                            onClick = {
+                                showAttachMenu = false
+                                runCatching { openDocumentLauncher.launch(arrayOf("*/*")) }
+                            },
+                            modifier = Modifier.testTag("attach_menu_file")
+                        )
+                    }
                 }
                 if (onSpeakMessage != null || onOpenTtsModelPicker != null || onToggleAutoSpeak != null || onOpenSpeechSettings != null) {
                     IconButton(
@@ -1407,7 +1628,7 @@ fun AiChatScreen(
                     onValueChange = { input = it },
                     placeholder = {
                         Text(
-                            "Message local model…",
+                            if (chatState.supportsVision) "Message or paste image…" else "Message local model…",
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     },
@@ -1421,6 +1642,7 @@ fun AiChatScreen(
                     ),
                     modifier = Modifier
                         .weight(1f)
+                        .contentReceiver(receiveContentListener)
                         .testTag("chat_input")
                 )
                 Spacer(Modifier.width(4.dp))
@@ -1444,7 +1666,9 @@ fun AiChatScreen(
                         }
                     }
                 } else {
-                    val canSend = inferenceState.isReady && input.isNotBlank()
+                    val isImagePreparing = chatState.stagedImageState is com.example.inference.StagedImageState.Preparing
+                    val hasPayload = input.isNotBlank() || chatState.stagedImagePath != null || chatState.stagedFile != null
+                    val canSend = inferenceState.isReady && !isImagePreparing && hasPayload
                     Surface(
                         onClick = {
                             val txt = input

@@ -126,6 +126,7 @@ fun ModelsScreen(
     onLoadModel: (DownloadedModelEntity, InferenceBackendCapability?) -> Unit,
     onUnloadModel: () -> Unit,
     onDeleteModel: (DownloadedModelEntity) -> Unit,
+    onDownloadMissingMmproj: (DownloadedModelEntity) -> Unit = {},
     availableRamBytes: Long = 0L,
     totalRamBytes: Long = 0L,
     onDismissRuntimeError: () -> Unit = {},
@@ -271,6 +272,20 @@ fun ModelsScreen(
                         CompatibilityTierBadge(compat.tier)
                     }
 
+                    val isGgufFile = model.fileName.endsWith(".gguf", ignoreCase = true)
+                    val availableMmprojs = remember(model.localPath, downloadHistory.size) {
+                        if (isGgufFile) {
+                            com.example.inference.LlamaCppRunner.findAvailableMmprojs(java.io.File(model.localPath))
+                        } else emptyList()
+                    }
+                    val looksLikeVisionModel = remember(model.repoId, model.fileName, model.displayName) {
+                        val lower = "${model.repoId} ${model.fileName} ${model.displayName}".lowercase(Locale.US)
+                        lower.contains("-vl") || lower.contains("vl-") || lower.contains("_vl") ||
+                            lower.contains("vision") || lower.contains("llava") ||
+                            lower.contains("minicpm-v") || lower.contains("internvl") ||
+                            lower.contains("smolvlm") || lower.contains("pixtral")
+                    }
+
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -279,6 +294,11 @@ fun ModelsScreen(
                         ModelSpecTag(ModelCompatibilityManager.formatParamsOrUnknown(model.parameterBillions))
                         ModelSpecTag(model.quantization)
                         ModelSpecTag(ModelCompatibilityManager.formatModelSizeOrUnknown(model.fileSizeBytes))
+                        if (isGgufFile && availableMmprojs.isNotEmpty()) {
+                            ModelSpecTag("Vision mmproj Ready")
+                        } else if (isGgufFile && looksLikeVisionModel && compat.canRunOnDevice) {
+                            ModelSpecTag("Vision mmproj Missing")
+                        }
                         if (isLoaded) {
                             StatusDotPill(
                                 label = "Active · ${inferenceState.activeBackend?.name ?: "CPU"}",
@@ -388,6 +408,16 @@ fun ModelsScreen(
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                                 ) {
                                     Text("GPU")
+                                }
+                            }
+                            if (isGgufFile && looksLikeVisionModel && availableMmprojs.isEmpty() && compat.canRunOnDevice && !offlineMode) {
+                                OutlinedButton(
+                                    onClick = { onDownloadMissingMmproj(model) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier.testTag("get_mmproj_btn_${model.repoId}")
+                                ) {
+                                    Text("Get mmproj")
                                 }
                             }
                         }
@@ -1171,6 +1201,17 @@ fun ModelsScreen(
                             ModelSpecTag("License: ${detail.license}")
                             ModelSpecTag(detail.gatedStatus)
                             ModelSpecTag("Arch: ${detail.architecture}")
+                            detail.selectedMmprojFile?.let { mm ->
+                                ModelSpecTag("Vision mmproj: ${ModelCompatibilityManager.formatModelSizeOrUnknown(mm.sizeBytes)}")
+                            }
+                        }
+                        detail.selectedMmprojFile?.let { mm ->
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Includes companion vision projector (${java.io.File(mm.fileName).name}); downloads automatically with GGUF.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                         if (discoveryState.isInspectingDetail) {
                             Spacer(Modifier.height(8.dp))

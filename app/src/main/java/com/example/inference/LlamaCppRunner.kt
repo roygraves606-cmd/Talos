@@ -187,6 +187,8 @@ class LlamaCppRunner internal constructor(
     private var activeContextId: Int? = null
     @Volatile
     private var loadedFilePath: String? = null
+    @Volatile
+    private var loadedWithMmproj: Boolean = false
     private var loadedArchitectureHint: String = ""
     private var effectiveContextLength: Int = DEFAULT_MOBILE_CTX
     private var currentSettings: InferenceSamplerSettings = InferenceSamplerSettings()
@@ -274,6 +276,16 @@ class LlamaCppRunner internal constructor(
                 )
             }
 
+            val ggufHeader = GgufMetadataReader.read(file)
+            val archSupportError = GgufMetadataReader.checkRuntimeArchitectureSupport(
+                architecture = ggufHeader?.architecture,
+                modelNameOrId = "$architectureHint ${file.name}"
+            )
+            if (archSupportError != null) {
+                recordDiagnostic("GGUF architecture rejected pre-init: $archSupportError", true)
+                return Result.failure(IllegalStateException(archSupportError))
+            }
+
             val thermal = ThermalThrottlePolicy.evaluate(hardware, settings.speedMode)
             if (thermal.shouldBlockInference) {
                 return Result.failure(
@@ -286,7 +298,13 @@ class LlamaCppRunner internal constructor(
             lastThreads = threads
             val cappedRequestedCtx = thermal.recommendedMaxContext?.let { minOf(settings.contextLength, it) }
                 ?: settings.contextLength
-            val requestedCtx = cappedRequestedCtx.coerceIn(512, 4096)
+            val validMmproj = mmprojFile?.takeIf { it.exists() && it.isFile && it.length() > 0L }
+            val hasMmproj = validMmproj != null
+            val requestedCtx = if (hasMmproj && hardware.totalPhysicalRamBytes >= 3_600_000_000L) {
+                maxOf(cappedRequestedCtx, 2048).coerceIn(512, 4096)
+            } else {
+                cappedRequestedCtx.coerceIn(512, 4096)
+            }
             val fileUri = Uri.fromFile(file).toString()
 
             val attempts = buildLoadAttempts(
@@ -295,8 +313,9 @@ class LlamaCppRunner internal constructor(
                 fileSizeBytes = file.length(),
                 hardware = hardware,
                 requestedBatch = thermal.batchSize,
-                speedMode = settings.speedMode
-            ).map { it.copy(mmprojFile = mmprojFile) }
+                speedMode = settings.speedMode,
+                hasMmproj = hasMmproj
+            ).map { it.copy(mmprojFile = validMmproj) }
 
             val activeFactory = factoryWithDiag ?: sessionFactory
             val preLoadLogs = runCatching { nativeLogCapture() }.getOrDefault(emptyList())
@@ -364,9 +383,11 @@ class LlamaCppRunner internal constructor(
             activeSession = loadedSession
             activeContextId = loadedSession.contextPtr.hashCode()
             loadedFilePath = absPath
+            loadedWithMmproj = succeededAttempt.mmprojFile != null
             loadedArchitectureHint = buildString {
                 append(architectureHint).append(' ')
                 append(file.name).append(' ')
+                append(ggufHeader?.architecture.orEmpty()).append(' ')
                 append(loadedSession.modelDetails["desc"]?.toString().orEmpty())
             }.trim()
             effectiveContextLength = succeededAttempt.nCtx
@@ -423,13 +444,24 @@ class LlamaCppRunner internal constructor(
         if (session == null || activeContextId == null || loadedFilePath == null) {
             throw IllegalStateException("No llama.cpp GGUF model is loaded.")
         }
+        val activeImageFile = imageFile?.takeIf { it.exists() && it.isFile && it.length() > 0L }
+        if (activeImageFile != null && !loadedWithMmproj) {
+            throw IllegalStateException(
+                "Vision projector (mmproj) is not loaded for this GGUF model. Turn Vision ON in chat controls or download its mmproj file."
+            )
+        }
         val thermal = ThermalThrottlePolicy.evaluate(hardware, settings.speedMode)
         if (thermal.shouldBlockInference) {
             throw IllegalStateException(thermal.warningMessage ?: "Device is overheating; generation paused.")
         }
         applySamplerSettings(settings, hardware)
 
-        val formattedPrompt = formatPrompt(session, settings.systemPrompt, chatHistory, prompt)
+        val promptForFormatting = if (activeImageFile != null && !prompt.contains("<__media__>")) {
+            "<__media__>\n$prompt"
+        } else {
+            prompt
+        }
+        val formattedPrompt = formatPrompt(session, settings.systemPrompt, chatHistory, promptForFormatting)
         val responseBuilder = StringBuilder()
         val memoryAborted = AtomicBoolean(false)
         val firstTokenRecorded = AtomicBoolean(false)
@@ -469,10 +501,9 @@ class LlamaCppRunner internal constructor(
             "streamChat start | promptChars=${formattedPrompt.length} | speed=${settings.speedMode} | nCtx=$effectiveContextLength | nPredict=$nPredict | threads=$lastThreads | temp=$safeTemp | stops=${stopTokens.size} | image=${imageFile?.name ?: "none"}"
         )
 
-        var imageFdToClose: Int? = null
-        val imageFds: List<Int> = if (imageFile != null && imageFile.exists()) {
-            val (imgFd, _) = openDetachedReadOnlyFd(imageFile)
-            imageFdToClose = imgFd
+        val imageFds: List<Int> = if (activeImageFile != null) {
+            // Detached FD ownership transfers directly to native fdopen()/fclose() inside RNLlama doCompletion.
+            val (imgFd, _) = openDetachedReadOnlyFd(activeImageFile)
             listOf(imgFd)
         } else {
             emptyList()
@@ -535,11 +566,6 @@ class LlamaCppRunner internal constructor(
             recordDiagnostic("streamChat failed | elapsedMs=${System.currentTimeMillis() - startMs} | error=${t::class.java.simpleName}: ${t.message}", true)
             throw t
         } finally {
-            imageFdToClose?.let { fd ->
-                runCatching {
-                    ParcelFileDescriptor.adoptFd(fd).close()
-                }
-            }
             tokenSink.set(null)
             activeGenerating.set(false)
         }
@@ -647,6 +673,7 @@ class LlamaCppRunner internal constructor(
         activeSession = null
         activeContextId = null
         loadedFilePath = null
+        loadedWithMmproj = false
         loadedArchitectureHint = ""
         chatHistory.clear()
         if (session != null) {
@@ -799,7 +826,8 @@ class LlamaCppRunner internal constructor(
             fileSizeBytes: Long,
             hardware: DeviceHardwareSnapshot,
             requestedBatch: Int = DEFAULT_MOBILE_BATCH,
-            speedMode: InferenceSpeedMode = InferenceSpeedMode.BALANCED
+            speedMode: InferenceSpeedMode = InferenceSpeedMode.BALANCED,
+            hasMmproj: Boolean = false
         ): List<GgufLoadAttempt> {
             val ctx = requestedCtx.coerceIn(512, 4096)
             val allowNoMmap = hardware.totalPhysicalRamBytes <= 0L ||
@@ -837,7 +865,13 @@ class LlamaCppRunner internal constructor(
                 }
             }
 
-            if (speedMode == InferenceSpeedMode.MAX_SPEED ||
+            if (hasMmproj && (hardware.totalPhysicalRamBytes <= 0L || hardware.totalPhysicalRamBytes >= 3_600_000_000L)) {
+                // Vision tokens from mtmd need >= 2048 context headroom so image patches + prompt do not overflow
+                val vlCtx = minOf(maxOf(ctx, 2048), 2048)
+                addCtxPair(vlCtx)
+                addCtxPair(1024)
+                addCtxPair(512)
+            } else if (speedMode == InferenceSpeedMode.MAX_SPEED ||
                 fileSizeBytes >= LARGE_GGUF_SAFE_CTX_THRESHOLD_BYTES ||
                 ctx <= 1024
             ) {
@@ -870,6 +904,8 @@ class LlamaCppRunner internal constructor(
                 msg.contains("litertlm header") ||
                 msg.contains("unknown model architecture") ||
                 msg.contains("error loading model architecture") ||
+                msg.contains("not yet supported by the bundled") ||
+                msg.contains("not supported by the bundled") ||
                 msg.contains("invalid model_fd") ||
                 msg.contains("missing required parameter") ||
                 msg.contains("file size mismatch") ||

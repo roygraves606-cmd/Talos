@@ -552,7 +552,13 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                 },
                                 onOpenTtsModelPicker = ttsViewModel?.let { { showTtsModelPicker = true } },
                                 onOpenSpeechSettings = ttsViewModel?.let { { navigateTo(SpeechSettingsRoute) } },
-                                onOpenVoiceStore = ttsViewModel?.let { { navigateTo(VoiceStoreRoute) } }
+                                onOpenVoiceStore = ttsViewModel?.let { { navigateTo(VoiceStoreRoute) } },
+                                onStageImage = viewModel::stageImageForChat,
+                                onRemoveStagedImage = viewModel::removeStagedImage,
+                                onStageFile = viewModel::stageFileForChat,
+                                onRemoveStagedFile = viewModel::removeStagedFile,
+                                onToggleVision = viewModel::toggleVisionEnabled,
+                                onSelectMmproj = viewModel::selectMmproj
                             )
                         }
                         composable<CharactersRoute> {
@@ -613,6 +619,7 @@ fun WorkstationRoot(viewModel: WorkstationViewModel, ttsViewModel: TtsViewModel?
                                 onLoadModel = viewModel::loadModel,
                                 onUnloadModel = viewModel::unloadActiveModel,
                                 onDeleteModel = viewModel::deleteDownloadedModel,
+                                onDownloadMissingMmproj = viewModel::downloadMissingMmproj,
                                 availableRamBytes = hardware.availablePhysicalRamBytes,
                                 totalRamBytes = hardware.totalPhysicalRamBytes,
                                 onDismissRuntimeError = viewModel::clearInferenceError,
